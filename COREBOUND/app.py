@@ -434,7 +434,7 @@ def auto_assign_report(db, report_id, territory_id, ticket_no, title, reporter_i
 def alert_overdue_reports(db):
     """Create one-time overdue notifications for each report and its responsible people."""
     rows = db.execute("""SELECT id, ticket_no, title, reporter_id, assigned_leader_id, assigned_member_id
-        FROM reports WHERE due_at IS NOT NULL AND due_at < CURRENT_TIMESTAMP
+        FROM reports WHERE due_at IS NOT NULL AND due_at::timestamptz < CURRENT_TIMESTAMP
         AND status NOT IN ('resolved','invalid') AND overdue_alerted_at IS NULL""").fetchall()
     for r in rows:
         msg = f"OVERDUE: report {r['ticket_no']} — {r['title']} is past its deadline."
@@ -533,10 +533,10 @@ def admin_dashboard_context():
     territories = db.execute("SELECT id, name FROM territories ORDER BY name").fetchall()
     departments = db.execute("SELECT department FROM (SELECT DISTINCT department FROM users WHERE department IS NOT NULL AND TRIM(department) <> '') AS distinct_departments ORDER BY LOWER(department)").fetchall()
     report_stats = {r['status']: r['n'] for r in db.execute("SELECT status, COUNT(*) n FROM reports GROUP BY status")}
-    overdue_count = db.execute("SELECT COUNT(*) FROM reports WHERE due_at < CURRENT_TIMESTAMP AND status NOT IN ('resolved','invalid')").fetchone()[0]
-    recent_activity = db.execute("SELECT h.status, COUNT(*) n FROM report_status_history h WHERE h.changed_at >= (CURRENT_TIMESTAMP - INTERVAL '30 days') GROUP BY h.status ORDER BY n DESC").fetchall()
-    territory_stats = db.execute("SELECT t.name, COUNT(r.id) AS total, SUM(CASE WHEN r.status='resolved' THEN 1 ELSE 0 END) AS resolved, SUM(CASE WHEN r.due_at < CURRENT_TIMESTAMP AND r.status NOT IN ('resolved','invalid') THEN 1 ELSE 0 END) AS overdue FROM territories t LEFT JOIN reports r ON r.territory_id=t.id GROUP BY t.id,t.name ORDER BY total DESC,t.name").fetchall()
-    monthly_stats = db.execute("SELECT TO_CHAR(created_at, 'YYYY-MM') AS month, COUNT(*) AS total, SUM(CASE WHEN status='resolved' THEN 1 ELSE 0 END) AS resolved FROM reports WHERE created_at >= (CURRENT_TIMESTAMP - INTERVAL '6 months') GROUP BY TO_CHAR(created_at, 'YYYY-MM') ORDER BY month").fetchall()
+    overdue_count = db.execute("SELECT COUNT(*) FROM reports WHERE due_at IS NOT NULL AND due_at::timestamptz < CURRENT_TIMESTAMP AND status NOT IN ('resolved','invalid')").fetchone()[0]
+    recent_activity = db.execute("SELECT h.status, COUNT(*) n FROM report_status_history h WHERE h.changed_at::timestamptz >= (CURRENT_TIMESTAMP - INTERVAL '30 days') GROUP BY h.status ORDER BY n DESC").fetchall()
+    territory_stats = db.execute("SELECT t.name, COUNT(r.id) AS total, SUM(CASE WHEN r.status='resolved' THEN 1 ELSE 0 END) AS resolved, SUM(CASE WHEN r.due_at IS NOT NULL AND r.due_at::timestamptz < CURRENT_TIMESTAMP AND r.status NOT IN ('resolved','invalid') THEN 1 ELSE 0 END) AS overdue FROM territories t LEFT JOIN reports r ON r.territory_id=t.id GROUP BY t.id,t.name ORDER BY total DESC,t.name").fetchall()
+    monthly_stats = db.execute("SELECT TO_CHAR(created_at::timestamptz, 'YYYY-MM') AS month, COUNT(*) AS total, SUM(CASE WHEN status='resolved' THEN 1 ELSE 0 END) AS resolved FROM reports WHERE created_at::timestamptz >= (CURRENT_TIMESTAMP - INTERVAL '6 months') GROUP BY TO_CHAR(created_at::timestamptz, 'YYYY-MM') ORDER BY month").fetchall()
     completion_rate = round(100 * report_stats.get('resolved',0) / max(1, sum(report_stats.values())), 1)
     leaders = db.execute("SELECT id, full_name, username, territory_id FROM users WHERE role='team_leader' AND status='active' ORDER BY full_name").fetchall()
     pending_leader_applications = []  # Team Leader applications are no longer part of the workflow.
@@ -1567,7 +1567,7 @@ def reset_password(token):
     record = db.execute(
         "SELECT pr.user_id FROM password_reset_tokens pr "
         "JOIN users u ON u.id=pr.user_id "
-        "WHERE pr.token_hash=? AND pr.expires_at > CURRENT_TIMESTAMP AND u.status<>'removed'",
+        "WHERE pr.token_hash=? AND pr.expires_at::timestamptz > CURRENT_TIMESTAMP AND u.status<>'removed'",
         (token_hash,)
     ).fetchone()
 
@@ -2117,7 +2117,7 @@ def feedback():
     elif not 10 <= len(message) <= 1000:
         error = "Your message must be 10 to 1000 characters."
     elif db.execute(
-        "SELECT COUNT(*) FROM feedback WHERE user_id = ? AND created_at >= (CURRENT_TIMESTAMP - INTERVAL '1 day')",
+        "SELECT COUNT(*) FROM feedback WHERE user_id = ? AND created_at::timestamptz >= (CURRENT_TIMESTAMP - INTERVAL '1 day')",
         (user_id,),
     ).fetchone()[0] >= FEEDBACK_DAILY_LIMIT:
         error = f"You can send up to {FEEDBACK_DAILY_LIMIT} feedback messages a day. Please try again tomorrow."
