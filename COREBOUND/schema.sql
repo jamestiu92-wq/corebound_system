@@ -1,9 +1,22 @@
--- LNU Campus Facility and Damage Reporting and Monitoring System
--- SQLite schema.  Create the database with:  sqlite3 database.db < schema.sql
+-- COREBOUND / LNU Campus Facility and Equipment Damage Reporting System
+-- SQLite schema (current application schema).
+--
+-- This is the single, canonical schema file for COREBOUND.
+--
+-- Fresh database: initialize with the application (or run this file with
+-- sqlite3 against an empty database).
+-- Existing database: do NOT delete database.db. The application's init_db()
+-- routine adds any missing compatibility columns before executing this file.
+-- No separate SQL migration file is required.
+--
+-- IMPORTANT: SQLite CREATE TABLE IF NOT EXISTS does not alter an existing
+-- table. For an existing database, use the application's initialization
+-- routine so the required columns are added safely before indexes are made.
 
 PRAGMA foreign_keys = ON;
+PRAGMA user_version = 2;
 
--- Territories: areas of campus, each handled by one team
+-- Type 2 operational teams: fixed service units that receive routed reports
 CREATE TABLE IF NOT EXISTS territories (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT NOT NULL UNIQUE,
@@ -12,7 +25,7 @@ CREATE TABLE IF NOT EXISTS territories (
 
 -- Users (all 3 types, separated by role)
 --   reporter    = Type 1 (students, faculty, staff, teachers)
---   team_leader = Type 2 leader
+--   team_leader = Type 2 team leader
 --   team_member = Type 2 member
 --   admin       = Type 3
 -- Login uses the username.
@@ -25,12 +38,20 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash  TEXT NOT NULL,
     role           TEXT NOT NULL DEFAULT 'reporter'
                    CHECK (role IN ('reporter','team_leader','team_member','admin')),
-    territory_id   INTEGER,                     -- team_leader / team_member only
+    territory_id   INTEGER,                     -- legacy column name; stores the Type 2 team ID
     leader_id      INTEGER,                     -- team_member -> their team_leader
     status         TEXT NOT NULL DEFAULT 'active'
                    CHECK (status IN ('active','warned','removed')),
     warning_count  INTEGER NOT NULL DEFAULT 0,
     created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    -- Team Leader provisioning/activation fields. Original credentials are hashes, never plaintext.
+    original_username       TEXT,
+    original_email          TEXT,
+    original_password_hash  TEXT,
+    activation_required     INTEGER NOT NULL DEFAULT 0,
+    auth_version            INTEGER NOT NULL DEFAULT 0,
+    must_change_password    INTEGER NOT NULL DEFAULT 0,
+    must_change_password    INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (territory_id) REFERENCES territories(id),
     FOREIGN KEY (leader_id)    REFERENCES users(id)
 );
@@ -38,8 +59,12 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_one_leader_per_territory
     ON users(territory_id) WHERE role = 'team_leader';
 
--- Departments: shown in the report form. Each one belongs to a territory,
--- which decides which team receives the report.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_original_leader_username
+    ON users(original_username COLLATE NOCASE)
+    WHERE original_username IS NOT NULL;
+
+-- Report routing choices: exactly the five Type 2 operational teams.
+-- The legacy territory_id column links each choice to its matching team ID.
 CREATE TABLE IF NOT EXISTS departments (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     name          TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -53,7 +78,7 @@ CREATE TABLE IF NOT EXISTS reports (
     ticket_no           TEXT NOT NULL UNIQUE,          -- e.g. LNU-2026-00042
     reporter_id         INTEGER NOT NULL,
     department_id       INTEGER NOT NULL,
-    territory_id        INTEGER NOT NULL,              -- copied from the department, used for routing
+    territory_id        INTEGER NOT NULL,              -- legacy column name; stores the assigned Type 2 team ID
     category            TEXT NOT NULL
                         CHECK (category IN ('equipment','facility','room')),
     title               TEXT NOT NULL,
@@ -285,3 +310,26 @@ CREATE TABLE IF NOT EXISTS security_audit_log (
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     FOREIGN KEY (actor_id) REFERENCES users(id)
 );
+
+
+-- Account withdrawal requests. Approval deactivates the account but retains
+-- the users row and all report/assignment/audit history.
+CREATE TABLE IF NOT EXISTS account_withdrawal_requests (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER NOT NULL,
+    reason       TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending'
+                 CHECK (status IN ('pending','approved','rejected')),
+    admin_note   TEXT,
+    reviewed_by  INTEGER,
+    submitted_at TEXT NOT NULL DEFAULT (datetime('now')),
+    reviewed_at  TEXT,
+    FOREIGN KEY (user_id) REFERENCES users(id),
+    FOREIGN KEY (reviewed_by) REFERENCES users(id)
+);
+CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_status
+    ON account_withdrawal_requests(status, submitted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_user
+    ON account_withdrawal_requests(user_id, submitted_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_pending_withdrawal_per_user
+    ON account_withdrawal_requests(user_id) WHERE status='pending';

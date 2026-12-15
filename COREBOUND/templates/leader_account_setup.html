@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Team Leader Activation | COREBOUND</title>
+  <style>
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;background:url("/static/campus-background.jpg") center / cover no-repeat,linear-gradient(160deg,#cfd8de,#eef1f3);color:#243b53;font-family:Arial,Helvetica,sans-serif;display:grid;place-items:center;padding:24px}
+    .setup-card{width:min(100%,650px);background:#fff;border:1px solid #dce3eb;border-radius:18px;padding:clamp(22px,5vw,38px);box-shadow:0 12px 35px rgba(16,42,67,.08)}
+    .brand{font-size:13px;font-weight:800;letter-spacing:2px;color:#486581;margin-bottom:22px}
+    h1{margin:0 0 10px;color:#102a43;font-size:clamp(24px,4vw,32px)}
+    p{color:#526579;line-height:1.6}
+    .notice{background:#f0f5f9;border-left:4px solid #2b6cb0;border-radius:8px;padding:13px 15px;margin:20px 0;font-size:14px;line-height:1.5}
+    label{display:block;margin:18px 0 7px;font-weight:700;color:#243b53}
+    input{width:100%;padding:13px;border:1px solid #bcccdc;border-radius:9px;font:inherit}
+    input:focus{outline:3px solid rgba(43,108,176,.18);border-color:#2b6cb0}
+    button{margin-top:25px;width:100%;padding:14px;border:0;border-radius:9px;background:#102a43;color:white;font-weight:700;font-size:16px;cursor:pointer}
+    button:hover{background:#174a70}
+    .flash{padding:11px 13px;border-radius:8px;margin:8px 0;font-size:14px;line-height:1.45}
+    .flash.error{background:#fff5f5;color:#9b2c2c;border:1px solid #fed7d7}
+    .flash.success{background:#e9f6ef;color:#276749;border:1px solid #b7e4c7}
+    .hint{font-size:13px}
+  </style>
+</head>
+<body>
+  <main class="setup-card">
+    <div class="brand">COREBOUND · LNU</div>
+    <h1>Activate your Team Leader account</h1>
+    <p>Welcome, {{ account.full_name }}. Before you can access your dashboard, update your assigned login credentials.</p>
+    <div class="notice">Create your permanent login credentials using a new username, your personal email address, and a strong password. This is the only account-activation step before your Team Leader dashboard becomes available.</div>
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% for category, message in messages %}
+        <div class="flash">{{ message }}</div>
+      {% endfor %}
+    {% endwith %}
+    <form method="post" action="{{ url_for('leader_account_setup') }}" autocomplete="on">
+      <label for="username">New username</label>
+      <input id="username" name="username" type="text" minlength="4" maxlength="20"
+             pattern="[A-Za-z0-9_.]{4,20}" required autocomplete="username"
+             value="{{ form.get('username', '') }}">
+      <label for="email">Personal email address</label>
+      <input id="email" name="email" type="email" maxlength="254" required autocomplete="email"
+             value="{{ form.get('email', '') }}">
+      <label for="password">New password</label>
+      <input id="password" name="password" type="password" required autocomplete="new-password">
+      <label for="confirm_password">Confirm new password</label>
+      <input id="confirm_password" name="confirm_password" type="password" required autocomplete="new-password">
+      <p class="hint">Password requirements: at least 6 characters, one uppercase letter, one lowercase letter, one number, and one special character. Your password is stored securely.</p>
+      <button type="submit">Save and activate account</button>
+    </form>
+  </main>
+</body>
+</html>

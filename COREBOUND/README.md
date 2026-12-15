@@ -2,11 +2,18 @@
 
 This project keeps the existing Flask + SQLite structure and adds: automatic territory/team assignment, auditable report status history, severity-based deadlines and overdue alerts, progress notes with optional image evidence, before/after repair photos, Super Admin report analytics, and expanded account filters.
 
-## Setup
-1. Use Python 3.10+ and install Flask: `pip install flask click werkzeug`.
-2. Put the provided static assets (including `LNU.png`, `logo.png`/`LOGO.png`, and background images) in `static/`.
-3. Initialize a fresh database with `sqlite3 database.db < schema.sql`, or place your existing `database.db` beside `app.py`; the app migrates the new columns/tables on requests.
-4. Run `python app.py`. If your existing project uses a separate entrypoint command, use that instead.
+## Local laptop setup
+1. Use Python 3.10+ and open a terminal in the folder containing `app.py`.
+2. Create and activate a virtual environment: `python -m venv .venv` then activate it (`.venv\Scripts\activate` on Windows, or `source .venv/bin/activate` on macOS/Linux).
+3. Install dependencies: `python -m pip install -r requirements.txt`.
+4. Copy `.env.example` to `.env` and enter your own credentials. Do not share or commit `.env`.
+5. In Brevo, generate a **new API key** (revoke the previously exposed key), register and verify the sender email, then enter the new key and verified sender address in `.env`.
+6. Add your Google reCAPTCHA v2 site key and secret key to `.env` if CAPTCHA is enabled for your local login/registration pages. Register `localhost` (and `127.0.0.1` if required) in the reCAPTCHA settings.
+7. Keep your existing `database.db` beside `app.py`; the app applies its safe schema updates at startup. Back it up before testing.
+8. Start COREBOUND with `python app.py`, then open `http://127.0.0.1:5000` in your browser.
+9. Test Brevo from a second terminal in the same activated environment: `flask --app app test-brevo --to your-own-email@example.com`.
+
+Brevo sends through its transactional email API at `https://api.brevo.com/v3/smtp/email`. The sender address must be registered/verified in Brevo. A successful API response means Brevo accepted the request; it does not by itself guarantee inbox delivery.
 
 ## Feature behavior
 - Routing uses the department's territory, assigns the territory leader and least-loaded active team member when available. If no member exists, it alerts the leader and leaves the report ready for manual assignment.
@@ -18,12 +25,8 @@ This project keeps the existing Flask + SQLite structure and adds: automatic ter
 Back up your database before deploying. Run the test suite below before production use.
 
 
-## Phase 1–10 upgrade
-See `PHASES_1_TO_10.md` for the complete scope and safe-upgrade instructions. Run `python -m unittest discover -s tests -v` for automated static/schema checks. A full browser QA pass still needs to be run in the target environment.
-
-
-## Phase 1–10 upgrade
-See `PHASES_1_TO_10.md` for the complete scope and safe-upgrade instructions. Run `python -m unittest discover -s tests -v` for automated static/schema checks. A full browser QA pass still needs to be run in the target environment.
+## Testing
+Run `python -m unittest discover -s tests -v` if the test suite is present. A full browser QA pass should be completed in the local target environment before relying on the system.
 
 
 ## Original visual assets
