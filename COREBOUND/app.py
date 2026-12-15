@@ -242,7 +242,7 @@ def super_admin_email(db):
 
     row = db.execute(
         "SELECT email, full_name FROM users "
-        "WHERE role='admin' AND username=? COLLATE NOCASE AND status='active'",
+        "WHERE role='admin' AND LOWER(username) = LOWER(?) AND status='active'",
         (SUPER_ADMIN_USERNAME,),
     ).fetchone()
     database_email = (row["email"] or "").strip() if row else ""
@@ -434,14 +434,14 @@ def auto_assign_report(db, report_id, territory_id, ticket_no, title, reporter_i
 def alert_overdue_reports(db):
     """Create one-time overdue notifications for each report and its responsible people."""
     rows = db.execute("""SELECT id, ticket_no, title, reporter_id, assigned_leader_id, assigned_member_id
-        FROM reports WHERE due_at IS NOT NULL AND due_at < datetime('now')
+        FROM reports WHERE due_at IS NOT NULL AND due_at < CURRENT_TIMESTAMP
         AND status NOT IN ('resolved','invalid') AND overdue_alerted_at IS NULL""").fetchall()
     for r in rows:
         msg = f"OVERDUE: report {r['ticket_no']} — {r['title']} is past its deadline."
         for uid in {r['reporter_id'], r['assigned_leader_id'], r['assigned_member_id']}:
             if uid:
                 notify(db, uid, r['id'], msg)
-        db.execute("UPDATE reports SET overdue_alerted_at=datetime('now') WHERE id=?", (r['id'],))
+        db.execute("UPDATE reports SET overdue_alerted_at=CURRENT_TIMESTAMP WHERE id=?", (r['id'],))
     if rows:
         db.commit()
 
@@ -508,10 +508,10 @@ def admin_dashboard_context():
         where.append("u.status = ?")
         params.append(status_filter)
     if joined_from:
-        where.append("date(u.created_at) >= date(?)")
+        where.append("u.created_at::date >= CAST(? AS DATE)")
         params.append(joined_from)
     if joined_to:
-        where.append("date(u.created_at) <= date(?)")
+        where.append("u.created_at::date <= CAST(? AS DATE)")
         params.append(joined_to)
     if q:
         where.append("(u.full_name LIKE ? OR u.username LIKE ? OR u.email LIKE ? OR u.department LIKE ?)")
@@ -531,12 +531,12 @@ def admin_dashboard_context():
     total_reports = db.execute("SELECT COUNT(*) FROM account_reports").fetchone()[0]
     pending_reports = db.execute("SELECT COUNT(*) FROM account_reports WHERE status IN ('pending','under_review')").fetchone()[0]
     territories = db.execute("SELECT id, name FROM territories ORDER BY name").fetchall()
-    departments = db.execute("SELECT DISTINCT department FROM users WHERE trim(department)<>'' ORDER BY department COLLATE NOCASE").fetchall()
+    departments = db.execute("SELECT department FROM (SELECT DISTINCT department FROM users WHERE department IS NOT NULL AND TRIM(department) <> '') AS distinct_departments ORDER BY LOWER(department)").fetchall()
     report_stats = {r['status']: r['n'] for r in db.execute("SELECT status, COUNT(*) n FROM reports GROUP BY status")}
-    overdue_count = db.execute("SELECT COUNT(*) FROM reports WHERE due_at < datetime('now') AND status NOT IN ('resolved','invalid')").fetchone()[0]
-    recent_activity = db.execute("SELECT h.status, COUNT(*) n FROM report_status_history h WHERE h.changed_at >= datetime('now','-30 days') GROUP BY h.status ORDER BY n DESC").fetchall()
-    territory_stats = db.execute("SELECT t.name, COUNT(r.id) AS total, SUM(CASE WHEN r.status='resolved' THEN 1 ELSE 0 END) AS resolved, SUM(CASE WHEN r.due_at < datetime('now') AND r.status NOT IN ('resolved','invalid') THEN 1 ELSE 0 END) AS overdue FROM territories t LEFT JOIN reports r ON r.territory_id=t.id GROUP BY t.id,t.name ORDER BY total DESC,t.name").fetchall()
-    monthly_stats = db.execute("SELECT strftime('%Y-%m',created_at) AS month, COUNT(*) AS total, SUM(CASE WHEN status='resolved' THEN 1 ELSE 0 END) AS resolved FROM reports WHERE created_at >= datetime('now','-6 months') GROUP BY strftime('%Y-%m',created_at) ORDER BY month").fetchall()
+    overdue_count = db.execute("SELECT COUNT(*) FROM reports WHERE due_at < CURRENT_TIMESTAMP AND status NOT IN ('resolved','invalid')").fetchone()[0]
+    recent_activity = db.execute("SELECT h.status, COUNT(*) n FROM report_status_history h WHERE h.changed_at >= (CURRENT_TIMESTAMP - INTERVAL '30 days') GROUP BY h.status ORDER BY n DESC").fetchall()
+    territory_stats = db.execute("SELECT t.name, COUNT(r.id) AS total, SUM(CASE WHEN r.status='resolved' THEN 1 ELSE 0 END) AS resolved, SUM(CASE WHEN r.due_at < CURRENT_TIMESTAMP AND r.status NOT IN ('resolved','invalid') THEN 1 ELSE 0 END) AS overdue FROM territories t LEFT JOIN reports r ON r.territory_id=t.id GROUP BY t.id,t.name ORDER BY total DESC,t.name").fetchall()
+    monthly_stats = db.execute("SELECT TO_CHAR(created_at, 'YYYY-MM') AS month, COUNT(*) AS total, SUM(CASE WHEN status='resolved' THEN 1 ELSE 0 END) AS resolved FROM reports WHERE created_at >= (CURRENT_TIMESTAMP - INTERVAL '6 months') GROUP BY TO_CHAR(created_at, 'YYYY-MM') ORDER BY month").fetchall()
     completion_rate = round(100 * report_stats.get('resolved',0) / max(1, sum(report_stats.values())), 1)
     leaders = db.execute("SELECT id, full_name, username, territory_id FROM users WHERE role='team_leader' AND status='active' ORDER BY full_name").fetchall()
     pending_leader_applications = []  # Team Leader applications are no longer part of the workflow.
@@ -590,7 +590,7 @@ def admin_decide_leader_application(application_id):
     if decision == "approve":
         # Guard against conflicts created after the application was submitted.
         conflict = db.execute(
-            "SELECT 1 FROM users WHERE username=? COLLATE NOCASE OR email=? COLLATE NOCASE "
+            "SELECT 1 FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) "
             "OR (role='team_leader' AND territory_id=?)",
             (application["username"], application["email"], application["territory_id"]),
         ).fetchone()
@@ -605,7 +605,7 @@ def admin_decide_leader_application(application_id):
                  application["territory_name"], application["password_hash"], application["territory_id"]),
             )
             db.execute(
-                "UPDATE leader_applications SET status='approved', reviewed_at=datetime('now'), reviewed_by=? WHERE id=?",
+                "UPDATE leader_applications SET status='approved', reviewed_at=CURRENT_TIMESTAMP, reviewed_by=? WHERE id=?",
                 (session["user_id"], application_id),
             )
             db.commit()
@@ -627,7 +627,7 @@ def admin_decide_leader_application(application_id):
         flash(f"Approved {application['full_name']}. An email decision was sent if Brevo is configured.", "success")
     else:
         db.execute(
-            "UPDATE leader_applications SET status='denied', reviewed_at=datetime('now'), reviewed_by=? WHERE id=?",
+            "UPDATE leader_applications SET status='denied', reviewed_at=CURRENT_TIMESTAMP, reviewed_by=? WHERE id=?",
             (session["user_id"], application_id),
         )
         db.commit()
@@ -680,8 +680,8 @@ def admin_create_account():
 
     db = get_db()
     if db.execute(
-        "SELECT 1 FROM users WHERE username=? COLLATE NOCASE "
-        "OR original_username=? COLLATE NOCASE OR email=? COLLATE NOCASE",
+        "SELECT 1 FROM users WHERE LOWER(username) = LOWER(?) "
+        "OR LOWER(original_username) = LOWER(?) OR LOWER(email) = LOWER(?)",
         (username, username, email)
     ).fetchone():
         flash("That username or email is already registered or reserved.", "error")
@@ -708,7 +708,7 @@ def admin_create_account():
              territory["id"] if territory else None, leader["id"] if leader else None)
         )
         db.commit()
-        security_audit("account_created", "user", db.execute("SELECT id FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone()[0], f"Created role {role}")
+        security_audit("account_created", "user", db.execute("SELECT id FROM users WHERE LOWER(username) = LOWER(?)", (username,)).fetchone()[0], f"Created role {role}")
         db.commit()
     except sqlite3.IntegrityError:
         db.rollback()
@@ -815,7 +815,7 @@ def admin_update_account_report(report_id):
     if row is None:
         flash("Account report not found.", "error")
     else:
-        db.execute("UPDATE account_reports SET status=?, admin_note=?, reviewed_by=?, updated_at=datetime('now') WHERE id=?",
+        db.execute("UPDATE account_reports SET status=?, admin_note=?, reviewed_by=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                    (status, note, session["user_id"], report_id))
         db.commit()
         flash("Account report updated.", "success")
@@ -860,7 +860,7 @@ def account_withdrawal():
                     (account["id"], reason),
                 )
                 admin = db.execute(
-                    "SELECT id, email, full_name FROM users WHERE role='admin' AND username=? COLLATE NOCASE AND status='active'",
+                    "SELECT id, email, full_name FROM users WHERE role='admin' AND LOWER(username) = LOWER(?) AND status='active'",
                     (SUPER_ADMIN_USERNAME,),
                 ).fetchone()
                 if admin:
@@ -953,7 +953,7 @@ def admin_decide_withdrawal_request(request_id):
     new_status = "approved" if decision == "approve" else "rejected"
     try:
         decision_update = db.execute(
-            "UPDATE account_withdrawal_requests SET status=?, admin_note=?, reviewed_by=?, reviewed_at=datetime('now') "
+            "UPDATE account_withdrawal_requests SET status=?, admin_note=?, reviewed_by=?, reviewed_at=CURRENT_TIMESTAMP "
             "WHERE id=? AND status='pending'",
             (new_status, note or None, session["user_id"], request_id),
         )
@@ -970,11 +970,11 @@ def admin_decide_withdrawal_request(request_id):
                     flash("This Team Leader has no saved original credentials. No changes were saved.", "error")
                     return redirect(url_for("admin_withdrawal_requests"))
                 username_conflict = db.execute(
-                    "SELECT id FROM users WHERE id<>? AND username=? COLLATE NOCASE LIMIT 1",
+                    "SELECT id FROM users WHERE id<>? AND LOWER(username) = LOWER(?) LIMIT 1",
                     (row["user_id"], row["original_username"])
                 ).fetchone()
                 email_conflict = db.execute(
-                    "SELECT id FROM users WHERE id<>? AND email=? COLLATE NOCASE LIMIT 1",
+                    "SELECT id FROM users WHERE id<>? AND LOWER(email) = LOWER(?) LIMIT 1",
                     (row["user_id"], row["original_email"])
                 ).fetchone()
                 if username_conflict or email_conflict:
@@ -992,7 +992,7 @@ def admin_decide_withdrawal_request(request_id):
                 # Other account types are deactivated rather than deleted.
                 account_update = db.execute(
                     "UPDATE users SET status='removed' WHERE id=? AND role<>'admin' "
-                    "AND username<>? COLLATE NOCASE",
+                    "AND LOWER(username) <> LOWER(?)",
                     (row["user_id"], SUPER_ADMIN_USERNAME),
                 )
             if account_update.rowcount != 1:
@@ -1083,117 +1083,70 @@ def report_account():
 @app.cli.command("bootstrap-super-admin")
 @click.password_option(prompt="Super Admin password")
 def bootstrap_super_admin(password):
-    """Create the one designated Super Admin account if it does not already exist."""
+    """Create the designated Super Admin account using PostgreSQL."""
     if password_problems(password):
         raise click.ClickException("Password needs: " + ", ".join(password_problems(password)))
-    ensure_admin_db_file()
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS account_reports (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                reported_user_id INTEGER NOT NULL,
-                reporter_id INTEGER NOT NULL,
-                reason TEXT NOT NULL,
-                description TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending'
-                    CHECK (status IN ('pending','under_review','resolved','dismissed')),
-                admin_note TEXT,
-                reviewed_by INTEGER,
-                created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-                FOREIGN KEY (reported_user_id) REFERENCES users(id),
-                FOREIGN KEY (reporter_id) REFERENCES users(id),
-                FOREIGN KEY (reviewed_by) REFERENCES users(id)
-            );
-            CREATE TRIGGER IF NOT EXISTS trg_only_designated_admin_insert
-            BEFORE INSERT ON users
-            WHEN NEW.role='admin' AND (NEW.username COLLATE NOCASE <> 'COREBOUND0950'
-                 OR EXISTS (SELECT 1 FROM users WHERE role='admin'))
-            BEGIN SELECT RAISE(ABORT, 'Only the designated Super Admin account is allowed.'); END;
-        """)
-        existing = conn.execute("SELECT id FROM users WHERE role='admin' OR username=? COLLATE NOCASE",
-                                 (SUPER_ADMIN_USERNAME,)).fetchone()
-        if existing:
-            raise click.ClickException("A Super Admin/designated username already exists. No account was created.")
-        try:
-            conn.execute(
-                "INSERT INTO users (full_name, username, email, department, password_hash, role) "
-                "VALUES (?, ?, ?, ?, ?, 'admin')",
-                ("COREBOUND Super Admin", SUPER_ADMIN_USERNAME, "corebound0950@gmail.com",
-                 "Administration", generate_password_hash(password))
-            )
-        except sqlite3.IntegrityError as exc:
-            raise click.ClickException(f"Could not create the designated Super Admin: {exc}") from exc
+    db = get_db()
+    existing = db.execute(
+        "SELECT id FROM users WHERE role='admin' OR LOWER(username)=LOWER(?)",
+        (SUPER_ADMIN_USERNAME,),
+    ).fetchone()
+    if existing:
+        raise click.ClickException("A Super Admin/designated username already exists. No account was created.")
+    try:
+        db.execute(
+            "INSERT INTO users (full_name, username, email, department, password_hash, role) "
+            "VALUES (?, ?, ?, ?, ?, 'admin')",
+            ("COREBOUND Super Admin", SUPER_ADMIN_USERNAME, "corebound0950@gmail.com",
+             "Administration", generate_password_hash(password)),
+        )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        raise click.ClickException(f"Could not create the designated Super Admin: {exc}") from exc
     click.echo("The designated Super Admin account was created.")
+
 
 @app.cli.command("configure-super-admin")
 @click.option("--password", prompt="Super Admin password", hide_input=True,
               confirmation_prompt=True)
 def configure_super_admin(password):
-    """Create or reset the one designated Super Admin account."""
+    """Create or reset the designated Super Admin account in PostgreSQL."""
     if password_problems(password):
         raise click.ClickException("Password needs: " + ", ".join(password_problems(password)))
-    ensure_admin_db_file()
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS account_reports (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                reported_user_id INTEGER NOT NULL,
-                reporter_id INTEGER NOT NULL,
-                reason TEXT NOT NULL,
-                description TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending'
-                    CHECK (status IN ('pending','under_review','resolved','dismissed')),
-                admin_note TEXT,
-                reviewed_by INTEGER,
-                created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-                FOREIGN KEY (reported_user_id) REFERENCES users(id),
-                FOREIGN KEY (reporter_id) REFERENCES users(id),
-                FOREIGN KEY (reviewed_by) REFERENCES users(id)
-            );
-            CREATE TRIGGER IF NOT EXISTS trg_only_designated_admin_insert
-            BEFORE INSERT ON users
-            WHEN NEW.role='admin' AND (NEW.username COLLATE NOCASE <> 'COREBOUND0950'
-                 OR EXISTS (SELECT 1 FROM users WHERE role='admin'))
-            BEGIN SELECT RAISE(ABORT, 'Only the designated Super Admin account is allowed.'); END;
-        """)
-        rows = conn.execute(
-            "SELECT id, role FROM users WHERE username=? COLLATE NOCASE OR role='admin'",
-            (SUPER_ADMIN_USERNAME,)
-        ).fetchall()
-        if any(row["role"] == "admin" for row in rows):
-            admin = next(row for row in rows if row["role"] == "admin")
-            other = conn.execute(
-                "SELECT id FROM users WHERE username=? COLLATE NOCASE AND id<>?",
-                (SUPER_ADMIN_USERNAME, admin["id"])
-            ).fetchone()
-            if other:
-                raise click.ClickException("Username COREBOUND0950 is already used by another account.")
-            conn.execute(
-                "UPDATE users SET username=?, password_hash=?, status='active' WHERE id=? AND role='admin'",
-                (SUPER_ADMIN_USERNAME, generate_password_hash(password), admin["id"])
+    db = get_db()
+    rows = db.execute(
+        "SELECT id, role FROM users WHERE LOWER(username)=LOWER(?) OR role='admin'",
+        (SUPER_ADMIN_USERNAME,),
+    ).fetchall()
+    admin = next((row for row in rows if row["role"] == "admin"), None)
+    if admin:
+        other = db.execute(
+            "SELECT id FROM users WHERE LOWER(username)=LOWER(?) AND id<>?",
+            (SUPER_ADMIN_USERNAME, admin["id"]),
+        ).fetchone()
+        if other:
+            raise click.ClickException("Username COREBOUND0950 is already used by another account.")
+        db.execute(
+            "UPDATE users SET username=?, password_hash=?, status='active' WHERE id=? AND role='admin'",
+            (SUPER_ADMIN_USERNAME, generate_password_hash(password), admin["id"]),
+        )
+        db.commit()
+        click.echo("Existing designated Super Admin account updated and activated.")
+    else:
+        if rows:
+            raise click.ClickException(
+                "Username COREBOUND0950 already belongs to a non-admin account. "
+                "Rename that account before configuring the Super Admin."
             )
-            conn.commit()
-            click.echo("Existing designated Super Admin account updated and activated.")
-        else:
-            if rows:
-                raise click.ClickException(
-                    "Username COREBOUND0950 already belongs to a non-admin account. "
-                    "Rename that account before configuring the Super Admin."
-                )
-            conn.execute(
-                "INSERT INTO users (full_name, username, email, department, password_hash, role) "
-                "VALUES (?, ?, ?, ?, ?, 'admin')",
-                ("COREBOUND Super Admin", SUPER_ADMIN_USERNAME, "corebound0950@gmail.com",
-                 "Administration", generate_password_hash(password))
-            )
-            conn.commit()
-            click.echo("Designated Super Admin account created.")
-
+        db.execute(
+            "INSERT INTO users (full_name, username, email, department, password_hash, role) "
+            "VALUES (?, ?, ?, ?, ?, 'admin')",
+            ("COREBOUND Super Admin", SUPER_ADMIN_USERNAME, "corebound0950@gmail.com",
+             "Administration", generate_password_hash(password)),
+        )
+        db.commit()
+        click.echo("Designated Super Admin account created.")
 
 
 def ensure_admin_db_file():
@@ -1290,8 +1243,8 @@ def account_error(form, full_name, username, email, password, confirm, extra_fie
 
     db = get_db()
     if db.execute(
-        "SELECT 1 FROM users WHERE username = ? COLLATE NOCASE "
-        "OR original_username = ? COLLATE NOCASE",
+        "SELECT 1 FROM users WHERE LOWER(username) = LOWER(?) "
+        "OR LOWER(original_username) = LOWER(?)",
         (username, username)
     ).fetchone():
         return "That username is already taken or reserved for a pre-created Team Leader."
@@ -1382,7 +1335,7 @@ def login():
         FROM login_attempts
         WHERE (username_key=? OR ip_key=?)
           AND succeeded=0
-          AND attempted_at >= datetime('now','-15 minutes')
+          AND attempted_at >= (CURRENT_TIMESTAMP - INTERVAL '15 minutes')
         """,
         (username_key, ip_key)
     ).fetchone()[0]
@@ -1407,7 +1360,7 @@ def login():
         ), 400
 
     user = db.execute(
-        "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
+        "SELECT * FROM users WHERE LOWER(username) = LOWER(?)",
         (username,)
     ).fetchone()
 
@@ -1459,7 +1412,7 @@ def login():
     )
 
     db.execute(
-        "DELETE FROM login_attempts WHERE attempted_at < datetime('now','-30 days')"
+        "DELETE FROM login_attempts WHERE attempted_at < (CURRENT_TIMESTAMP - INTERVAL '30 days')"
     )
     db.commit()
 
@@ -1517,8 +1470,8 @@ def leader_account_setup():
 
         conflict = db.execute(
             "SELECT id FROM users WHERE id<>? AND "
-            "(username=? COLLATE NOCASE OR email=? COLLATE NOCASE "
-            "OR original_username=? COLLATE NOCASE) LIMIT 1",
+            "(LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) "
+            "OR LOWER(original_username) = LOWER(?)) LIMIT 1",
             (user["id"], username, email, username)
         ).fetchone()
         if conflict:
@@ -1572,7 +1525,7 @@ def forgot_password():
     db = get_db()
     ensure_password_reset_table()
     user = db.execute(
-        "SELECT id, full_name, email, status FROM users WHERE email=? COLLATE NOCASE",
+        "SELECT id, full_name, email, status FROM users WHERE LOWER(email) = LOWER(?)",
         (email,)
     ).fetchone()
 
@@ -1582,7 +1535,7 @@ def forgot_password():
         db.execute("DELETE FROM password_reset_tokens WHERE user_id=?", (user["id"],))
         db.execute(
             "INSERT INTO password_reset_tokens(user_id, token_hash, expires_at) "
-            "VALUES (?, ?, datetime('now','+1 hour'))",
+            "VALUES (?, ?, (CURRENT_TIMESTAMP + INTERVAL '1 hour'))",
             (user["id"], token_hash)
         )
         db.commit()
@@ -1614,7 +1567,7 @@ def reset_password(token):
     record = db.execute(
         "SELECT pr.user_id FROM password_reset_tokens pr "
         "JOIN users u ON u.id=pr.user_id "
-        "WHERE pr.token_hash=? AND pr.expires_at > datetime('now') AND u.status<>'removed'",
+        "WHERE pr.token_hash=? AND pr.expires_at > CURRENT_TIMESTAMP AND u.status<>'removed'",
         (token_hash,)
     ).fetchone()
 
@@ -2164,7 +2117,7 @@ def feedback():
     elif not 10 <= len(message) <= 1000:
         error = "Your message must be 10 to 1000 characters."
     elif db.execute(
-        "SELECT COUNT(*) FROM feedback WHERE user_id = ? AND created_at >= datetime('now', '-1 day')",
+        "SELECT COUNT(*) FROM feedback WHERE user_id = ? AND created_at >= (CURRENT_TIMESTAMP - INTERVAL '1 day')",
         (user_id,),
     ).fetchone()[0] >= FEEDBACK_DAILY_LIMIT:
         error = f"You can send up to {FEEDBACK_DAILY_LIMIT} feedback messages a day. Please try again tomorrow."
@@ -2477,7 +2430,7 @@ def team_members(db, leader_id):
         "COALESCE(SUM(CASE WHEN r.status = 'invalid' THEN 1 ELSE 0 END), 0) AS rejected "
         "FROM users u LEFT JOIN reports r ON r.assigned_member_id = u.id "
         "WHERE u.role = 'team_member' AND u.leader_id = ? AND u.status <> 'removed' "
-        "GROUP BY u.id ORDER BY u.full_name COLLATE NOCASE", (leader_id,))]
+        "GROUP BY u.id ORDER BY LOWER(u.full_name)", (leader_id,))]
 
 
 def team_context(user_id, q):
@@ -2779,7 +2732,7 @@ def member_task_update(report_id, action):
         notify(db, reporter, report_id, f"Your report {ticket} has been resolved. Thank you for reporting it!")
         notify(db, leader, report_id, f"{name} resolved {ticket} - {title}.")
 
-    db.execute("UPDATE reports SET status = ?, resolved_at = CASE WHEN ? = 'resolved' THEN datetime('now') "
+    db.execute("UPDATE reports SET status = ?, resolved_at = CASE WHEN ? = 'resolved' THEN CURRENT_TIMESTAMP "
                "ELSE resolved_at END WHERE id = ?", (new_status, new_status, report_id))
     add_history_note(db, report_id, new_status, note, me)
     db.commit()
@@ -2942,7 +2895,7 @@ TEAMS = [
 
 def seed_teams():
     with sqlite3.connect(DB_PATH) as conn:
-        conn.executemany("INSERT OR IGNORE INTO territories (name) VALUES (?)", [(n,) for n in TEAMS])
+        conn.executemany("INSERT INTO territories (name) VALUES (?) ON CONFLICT (name) DO NOTHING", [(n,) for n in TEAMS])
         conn.commit()
 
 
@@ -2958,7 +2911,7 @@ def seed_departments_from_territories():
         for name in TEAMS:
             row = conn.execute("SELECT id FROM territories WHERE name=?", (name,)).fetchone()
             if row:
-                conn.execute("INSERT OR IGNORE INTO departments (name, territory_id) VALUES (?, ?)", (name, row[0]))
+                conn.execute("INSERT INTO departments (name, territory_id) VALUES (?, ?) ON CONFLICT DO NOTHING", (name, row[0]))
         conn.commit()
 
 
