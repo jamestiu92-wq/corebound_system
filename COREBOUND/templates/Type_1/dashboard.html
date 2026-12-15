@@ -370,35 +370,26 @@
           </div>
           <div class="stat-num">{{ counts.progress }}</div>
         </div>
-        <div class="card stat">
-          <div class="stat-head">
-            <svg viewBox="0 0 24 24" fill="none" stroke="#1f9d55" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M7.500 12.500l3 3 6-7"/></svg>
-            Resolved Reports
-          </div>
-          <div class="stat-num">{{ counts.resolved }}</div>
-        </div>
-      </div>
+</div>
 
       <div class="lower">
         <div class="card">
           <h3>Report Status Overview</h3>
           <div class="overview">
             <div class="donut" style="background: {{ donut }}" role="img"
-                 aria-label="{{ total }} reports: {{ counts.pending }} pending, {{ counts.progress }} in progress, {{ counts.resolved }} resolved, {{ counts.closed }} rejected or closed">
-              <div class="donut-center"><b>{{ total }}</b>Total Reports</div>
+                 aria-label="{{ total }} active reports: {{ counts.pending }} pending and {{ counts.progress }} in progress">
+              <div class="donut-center"><b>{{ total }}</b>Active Reports</div>
             </div>
             <div class="legend">
               <div><span><i class="dot" style="background: var(--c-pending)"></i>Pending</span><b>{{ counts.pending }}</b><em>{{ percent.pending }}%</em></div>
               <div><span><i class="dot" style="background: var(--c-progress)"></i>In Progress</span><b>{{ counts.progress }}</b><em>{{ percent.progress }}%</em></div>
-              <div><span><i class="dot" style="background: var(--c-resolved)"></i>Resolved</span><b>{{ counts.resolved }}</b><em>{{ percent.resolved }}%</em></div>
-              <div><span><i class="dot" style="background: var(--c-closed)"></i>Rejected / Closed</span><b>{{ counts.closed }}</b><em>{{ percent.closed }}%</em></div>
             </div>
           </div>
         </div>
 
         <div class="card">
           <div class="recent-head">
-            <h3>Recent Reports</h3>
+            <h3>Recent Active Reports</h3>
             <a href="/my-reports">View all &rarr;</a>
           </div>
           {% if recent %}
@@ -474,7 +465,7 @@
   document.addEventListener("click", closeAll);
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeAll(); });
 
-  // Search filters the rows in Recent Reports
+  // Search filters the rows in Recent Active Reports
   var search = document.getElementById("search");
   var table = document.getElementById("recentTable");
   if (table) {

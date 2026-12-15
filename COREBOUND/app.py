@@ -19,9 +19,11 @@ import sqlite3
 import uuid
 import json
 import html
+import hashlib
 import urllib.parse
 import urllib.request
 import urllib.error
+from dotenv import load_dotenv
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -31,12 +33,15 @@ from flask import (Flask, flash, g, jsonify, redirect, render_template,
 from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Load local-only configuration from .env; real environment variables take precedence.
+load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
+
 DB_PATH = os.path.join(BASE_DIR, "database.db")
 SCHEMA_PATH = os.path.join(BASE_DIR, "schema.sql")
 
 app = Flask(__name__)   # templates/ and static/ are picked up automatically
 def load_secret_key():
-    # Vercel production: read the secret from environment variables.
+    # Use an environment secret when provided; otherwise use a local secret file.
     secret_key = os.environ.get("FLASK_SECRET_KEY")
 
     if secret_key:
@@ -47,11 +52,6 @@ def load_secret_key():
         return secret_key
 
     # Local development: use the existing secret-key file.
-    if os.environ.get("VERCEL"):
-        raise RuntimeError(
-            "FLASK_SECRET_KEY must be configured in Vercel Environment Variables."
-        )
-
     path = os.path.join(BASE_DIR, ".flask_secret_key")
 
     try:
@@ -85,7 +85,23 @@ app.permanent_session_lifetime = timedelta(days=14)   # used by "Remember me"
 
 UPLOAD_DIR = os.path.join(BASE_DIR, "static", "uploads")
 MAX_PHOTO_BYTES = 5 * 1024 * 1024
-CATEGORIES = [("equipment", "Equipment"), ("facility", "Facility"), ("room", "Room")]
+CATEGORIES = [
+    ("building", "Building / Structural Damage"),
+    ("electrical", "Electrical"),
+    ("plumbing", "Plumbing / Water"),
+    ("furniture", "Furniture / Fixtures"),
+    ("it_equipment", "IT / Computer Equipment"),
+    ("laboratory", "Laboratory Equipment"),
+    ("safety", "Environmental / Safety"),
+    ("classroom", "Classroom / Room Condition"),
+    ("other", "Other"),
+]
+# Category-to-territory routing. Territory 5 has no active Team Leader in
+# the supplied database, so it is intentionally excluded from auto-routing.
+CATEGORY_TERRITORY_MAP = {
+    "building": 1, "electrical": 3, "plumbing": 1, "furniture": 1,
+    "it_equipment": 2, "safety": 4, "classroom": 1,
+}
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.]{4,20}$")   # 4 to 20 letters, numbers, _ or .
@@ -96,8 +112,10 @@ USERNAME_RE = re.compile(r"^[A-Za-z0-9_.]{4,20}$")   # 4 to 20 letters, numbers,
 # ------------------------------------------------------------------
 BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
 BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "").strip()
-BREVO_SENDER_EMAIL = os.environ.get("BREVO_SENDER_EMAIL", "corebound0950@gmail.com").strip()
+BREVO_SENDER_EMAIL = os.environ.get("BREVO_SENDER_EMAIL", "").strip()
 BREVO_SENDER_NAME = os.environ.get("BREVO_SENDER_NAME", "COREBOUND").strip()
+# Dedicated destination for Super Admin system notifications (not the Brevo sender).
+COREBOUND_ADMIN_EMAIL = os.environ.get("COREBOUND_ADMIN_EMAIL", "").strip()
 
 
 def send_email(to_email, subject, text_content, html_content=None, to_name=None):
@@ -112,10 +130,11 @@ def send_email(to_email, subject, text_content, html_content=None, to_name=None)
         "sender": {"name": BREVO_SENDER_NAME or "COREBOUND", "email": BREVO_SENDER_EMAIL},
         "to": [{"email": str(to_email).strip(), **({"name": str(to_name).strip()} if to_name else {})}],
         "subject": str(subject)[:200],
-        "textContent": str(text_content)[:20000],
     }
     if html_content:
         payload["htmlContent"] = str(html_content)[:30000]
+    else:
+        payload["textContent"] = str(text_content)[:20000]
     req = urllib.request.Request(
         BREVO_API_URL,
         data=json.dumps(payload).encode("utf-8"),
@@ -159,21 +178,45 @@ def send_email_html(to_email, subject, heading, paragraphs, to_name=None):
     return send_email(to_email, subject, text_body, body_html, to_name=to_name)
 
 
+@app.cli.command("test-brevo")
+@click.option("--to", "to_email", required=True, help="Email address that should receive the test message.")
+def test_brevo(to_email):
+    """Send a test message using the local Brevo configuration."""
+    if not BREVO_API_KEY:
+        raise click.ClickException("BREVO_API_KEY is missing. Add your new API key to the local .env file.")
+    if not BREVO_SENDER_EMAIL:
+        raise click.ClickException("BREVO_SENDER_EMAIL is missing. Add your verified sender email to .env.")
+    sent = send_email_html(
+        to_email,
+        "COREBOUND Brevo configuration test",
+        "Brevo is connected",
+        ["This is a test email from your local COREBOUND application."],
+        to_name="COREBOUND Test Recipient",
+    )
+    if not sent:
+        raise click.ClickException("Brevo did not accept the test email. Check the Flask terminal output and your Brevo settings.")
+    click.echo("Brevo accepted the test email request. Check the recipient inbox and spam folder.")
+
+
 def super_admin_email(db):
-    """Resolve the designated Super Admin's real email, with an optional environment fallback."""
+    """Resolve the Super Admin notification destination, preferring explicit config."""
+    # An explicit notification address must take priority over the seeded account's
+    # placeholder address (for example, corebound0950@gmail.com).
+    if EMAIL_RE.fullmatch(COREBOUND_ADMIN_EMAIL) and not COREBOUND_ADMIN_EMAIL.lower().endswith(".local"):
+        return COREBOUND_ADMIN_EMAIL, "COREBOUND Super Admin"
+
     row = db.execute(
-        "SELECT email, full_name FROM users WHERE role='admin' AND username=? COLLATE NOCASE AND status='active'",
+        "SELECT email, full_name FROM users "
+        "WHERE role='admin' AND username=? COLLATE NOCASE AND status='active'",
         (SUPER_ADMIN_USERNAME,),
     ).fetchone()
-    if row and EMAIL_RE.fullmatch((row["email"] or "").strip()):
-        return row["email"].strip(), row["full_name"]
-    fallback = os.environ.get("COREBOUND_ADMIN_EMAIL", "").strip()
-    if EMAIL_RE.fullmatch(fallback):
-        return fallback, "COREBOUND Super Admin"
-    # Development fallback when the seeded admin has a non-deliverable .local address.
-    if EMAIL_RE.fullmatch(BREVO_SENDER_EMAIL):
-        return BREVO_SENDER_EMAIL, "COREBOUND Super Admin"
-    app.logger.warning("Super Admin email is not configured with a deliverable address.")
+    database_email = (row["email"] or "").strip() if row else ""
+    if EMAIL_RE.fullmatch(database_email) and not database_email.lower().endswith(".local"):
+        return database_email, row["full_name"]
+
+    app.logger.error(
+        "Super Admin notification email is missing or invalid. Set COREBOUND_ADMIN_EMAIL in .env."
+    )
     return None, None
 
 
@@ -196,9 +239,61 @@ def close_db(_exc):
 
 
 def init_db():
-    """Create the tables from schema.sql (safe to run more than once)."""
-    with sqlite3.connect(DB_PATH) as conn, open(SCHEMA_PATH, encoding="utf-8") as f:
-        conn.executescript(f.read())
+    """Safely initialize or upgrade the existing COREBOUND SQLite database.
+
+    SQLite CREATE TABLE IF NOT EXISTS does not add columns to existing tables.
+    Add compatibility columns first, then execute the canonical schema so its
+    indexes and triggers can be created without deleting existing records.
+    """
+    if not os.path.isfile(SCHEMA_PATH):
+        raise FileNotFoundError(f"COREBOUND schema file was not found: {SCHEMA_PATH}")
+
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                full_name TEXT NOT NULL,
+                username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                department TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'reporter'
+                    CHECK (role IN ('reporter','team_leader','team_member','admin')),
+                territory_id INTEGER,
+                leader_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active','warned','removed')),
+                warning_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        """)
+        user_columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+        compatibility_columns = (
+            ("original_username", "TEXT"),
+            ("original_email", "TEXT"),
+            ("original_password_hash", "TEXT"),
+            ("activation_required", "INTEGER NOT NULL DEFAULT 0"),
+            ("auth_version", "INTEGER NOT NULL DEFAULT 0"),
+            ("must_change_password", "INTEGER NOT NULL DEFAULT 0"),
+        )
+        for column, definition in compatibility_columns:
+            if column not in user_columns:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
+
+        # Store original leader credentials as hashes; do not alter other users.
+        conn.execute("""
+            UPDATE users
+               SET original_username = username,
+                   original_email = email,
+                   original_password_hash = password_hash,
+                   activation_required = 1
+             WHERE role = 'team_leader'
+               AND original_username IS NULL
+        """)
+        with open(SCHEMA_PATH, encoding="utf-8") as schema_file:
+            conn.executescript(schema_file.read())
+        conn.commit()
 
 
 
@@ -251,6 +346,33 @@ def ensure_admin_tables():
         BEGIN
             SELECT RAISE(ABORT, 'Only the designated Super Admin account is allowed.');
         END;
+    """)
+    db.commit()
+
+
+def ensure_withdrawal_tables():
+    """Create account-withdrawal request storage without changing existing users."""
+    db = get_db()
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS account_withdrawal_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending','approved','rejected')),
+            admin_note TEXT,
+            reviewed_by INTEGER,
+            submitted_at TEXT NOT NULL DEFAULT (datetime('now')),
+            reviewed_at TEXT,
+            FOREIGN KEY (user_id) REFERENCES users(id),
+            FOREIGN KEY (reviewed_by) REFERENCES users(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_status
+            ON account_withdrawal_requests(status, submitted_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_user
+            ON account_withdrawal_requests(user_id, submitted_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_one_pending_withdrawal_per_user
+            ON account_withdrawal_requests(user_id) WHERE status='pending';
     """)
     db.commit()
 
@@ -356,6 +478,40 @@ def ensure_email_workflow_tables():
     user_columns = {row[1] for row in db.execute("PRAGMA table_info(users)")}
     if "must_change_password" not in user_columns:
         db.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0")
+
+    # Team Leader first-login activation and original credential recovery.
+    user_columns = {row[1] for row in db.execute("PRAGMA table_info(users)")}
+    for column, definition in (
+        ("original_username", "TEXT"),
+        ("original_email", "TEXT"),
+        ("original_password_hash", "TEXT"),
+        ("activation_required", "INTEGER NOT NULL DEFAULT 0"),
+        ("auth_version", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if column not in user_columns:
+            db.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
+
+    # Retire the legacy forced-change flag. COREBOUND now uses the single
+    # Team Leader activation form; no separate change-password route/template exists.
+    # This changes only the obsolete flag, never the stored password hashes.
+    db.execute("UPDATE users SET must_change_password=0 WHERE COALESCE(must_change_password,0)<>0")
+
+    # Capture each pre-created Team Leader's current credentials exactly once.
+    # The .local email is an internal placeholder, not a real delivery address.
+    db.execute("""
+        UPDATE users
+           SET original_username = username,
+               original_email = email,
+               original_password_hash = password_hash,
+               activation_required = 1
+         WHERE role='team_leader'
+           AND original_username IS NULL
+    """)
+    db.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_original_leader_username
+        ON users(original_username COLLATE NOCASE)
+        WHERE original_username IS NOT NULL
+    """)
     db.commit()
 
 
@@ -366,6 +522,7 @@ def migrate_feature_schema():
     try:
         ensure_feature_tables()
         ensure_email_workflow_tables()
+        ensure_withdrawal_tables()
     except sqlite3.Error:
         pass
 
@@ -388,22 +545,27 @@ def corebound_security_guard():
             if request.accept_mimetypes.best == "application/json" or request.path.startswith(("/member/", "/leader/reports/")):
                 return jsonify(error="Security token expired or missing. Refresh the page and try again."), 400
             abort(400, description="Security token missing or invalid. Refresh the page and try again.")
-    # Team members created by a leader must replace their emailed temporary password first.
-    if session.get("must_change_password") and request.endpoint not in (
-        "change_password", "logout", "static"
-    ):
-        return redirect(url_for("change_password"))
+    # Team Leader first-login activation is the single credential-setup workflow.
+    # The separate change-password page was removed; never redirect other roles
+    # into the Team Leader-only setup endpoint.
     # Re-check the current account on every authenticated request so suspensions
     # and role changes take effect without waiting for session expiry.
     if "user_id" in session:
         try:
-            row = get_db().execute("SELECT username, role, status FROM users WHERE id=?", (session["user_id"],)).fetchone()
-            if row is None or row["status"] == "removed" or row["role"] != session.get("role"):
+            row = get_db().execute(
+                "SELECT username, role, status, COALESCE(activation_required,0) AS activation_required, "
+                "COALESCE(auth_version,0) AS auth_version FROM users WHERE id=?", (session["user_id"],)
+            ).fetchone()
+            if (row is None or row["status"] == "removed" or row["role"] != session.get("role")
+                    or int(row["auth_version"]) != int(session.get("auth_version", -1))):
                 session.clear()
                 if request.path.startswith(("/member/", "/leader/")):
                     return jsonify(error="Your account session is no longer active. Please log in again."), 401
                 return redirect(url_for("login"))
             session["username"] = row["username"]
+            if row["role"] == "team_leader" and row["activation_required"]:
+                if request.endpoint not in ("leader_account_setup", "logout", "static"):
+                    return redirect(url_for("leader_account_setup"))
         except sqlite3.Error:
             # During first-time database initialization there may be no users table.
             pass
@@ -418,17 +580,37 @@ def corebound_security_headers(response):
         token = session.get("_csrf_token", "")
         # Inject the token into all POST forms without requiring invasive redesign
         # of existing HTML templates; fetch POSTs use the meta token below.
-        html = response.get_data(as_text=True)
-        if "</head>" in html:
-            html = html.replace("</head>", '<meta name="csrf-token" content="' + token + '"></head>', 1)
+        page_html = response.get_data(as_text=True)
+        if "</head>" in page_html:
+            page_html = page_html.replace("</head>", '<meta name="csrf-token" content="' + token + '"></head>', 1)
         form_pattern = re.compile(r"<form\b[^>]*>", re.IGNORECASE)
         def add_token(match):
             tag = match.group(0)
             if re.search(r"\bmethod\s*=\s*([\"']?)post\1", tag, re.IGNORECASE):
                 return tag + '<input type="hidden" name="csrf_token" value="' + token + '">'
             return tag
-        html = form_pattern.sub(add_token, html)
-        response.set_data(html)
+        page_html = form_pattern.sub(add_token, page_html)
+        # Keep account withdrawal accessible for every non-admin account type.
+        # The Super Admin receives a separate review-page shortcut.
+        if session.get("user_id") and "</body>" in page_html:
+            if session.get("role") == "admin":
+                target_url = url_for("admin_withdrawal_requests")
+                link_label = "Withdrawal requests"
+            else:
+                target_url = url_for("account_withdrawal")
+                link_label = "Account withdrawal"
+            safe_url = html.escape(target_url, quote=True)
+            shortcut = (
+                '<a class="corebound-withdrawal-shortcut" href="' + safe_url + '">' +
+                html.escape(link_label) + '</a>'
+                '<style>.corebound-withdrawal-shortcut{position:fixed;right:18px;bottom:68px;z-index:9998;'
+                'background:#102a43;color:#fff;border:2px solid #f9dc4e;border-radius:999px;padding:11px 16px;'
+                'font:600 14px/1.2 system-ui,sans-serif;box-shadow:0 5px 18px #102a4333;text-decoration:none}'
+                '.corebound-withdrawal-shortcut:hover{background:#0b5a8a}'
+                '@media(max-width:480px){.corebound-withdrawal-shortcut{right:10px;bottom:62px;padding:10px 12px}}</style>'
+            )
+            page_html = page_html.replace("</body>", shortcut + "</body>", 1)
+        response.set_data(page_html)
     return response
 
 def deadline_for(severity):
@@ -572,11 +754,7 @@ def admin_dashboard_context():
     monthly_stats = db.execute("SELECT strftime('%Y-%m',created_at) AS month, COUNT(*) AS total, SUM(CASE WHEN status='resolved' THEN 1 ELSE 0 END) AS resolved FROM reports WHERE created_at >= datetime('now','-6 months') GROUP BY strftime('%Y-%m',created_at) ORDER BY month").fetchall()
     completion_rate = round(100 * report_stats.get('resolved',0) / max(1, sum(report_stats.values())), 1)
     leaders = db.execute("SELECT id, full_name, username, territory_id FROM users WHERE role='team_leader' AND status='active' ORDER BY full_name").fetchall()
-    pending_leader_applications = db.execute(
-        "SELECT a.id, a.full_name, a.username, a.email, a.department, a.submitted_at, t.name AS territory "
-        "FROM leader_applications a JOIN territories t ON t.id=a.territory_id "
-        "WHERE a.status='pending' ORDER BY a.submitted_at, a.id"
-    ).fetchall()
+    pending_leader_applications = []  # Team Leader applications are no longer part of the workflow.
     notifications = db.execute(
         "SELECT id, message, created_at FROM notifications WHERE user_id=? ORDER BY created_at DESC, id DESC LIMIT 8",
         (session["user_id"],)
@@ -693,10 +871,9 @@ def admin_create_account():
     department = form.get("department", "").strip()
     password = form.get("password", "")
     role = form.get("role", "reporter")
-    territory_id = form.get("territory_id", "").strip()
     leader_id = form.get("leader_id", "").strip()
 
-    if role not in ("reporter", "team_leader", "team_member"):
+    if role not in ("reporter", "team_member"):
         flash("Choose a valid non-admin account type.", "error")
         return redirect(url_for("admin_dashboard"))
     if not (full_name and username and email and department and password):
@@ -717,23 +894,17 @@ def admin_create_account():
         return redirect(url_for("admin_dashboard"))
 
     db = get_db()
-    if db.execute("SELECT 1 FROM users WHERE username=? COLLATE NOCASE OR email=? COLLATE NOCASE",
-                  (username, email)).fetchone():
-        flash("That username or email is already registered.", "error")
+    if db.execute(
+        "SELECT 1 FROM users WHERE username=? COLLATE NOCASE "
+        "OR original_username=? COLLATE NOCASE OR email=? COLLATE NOCASE",
+        (username, username, email)
+    ).fetchone():
+        flash("That username or email is already registered or reserved.", "error")
         return redirect(url_for("admin_dashboard"))
 
     territory = None
     leader = None
-    if role == "team_leader":
-        territory = db.execute("SELECT id, name FROM territories WHERE id=?", (territory_id,)).fetchone()
-        if not territory:
-            flash("Choose a valid campus territory for the team leader.", "error")
-            return redirect(url_for("admin_dashboard"))
-        if db.execute("SELECT 1 FROM users WHERE role='team_leader' AND territory_id=?", (territory_id,)).fetchone():
-            flash("That territory already has a team leader.", "error")
-            return redirect(url_for("admin_dashboard"))
-        department = territory["name"]
-    elif role == "team_member":
+    if role == "team_member":
         leader = db.execute("SELECT id, territory_id, department FROM users WHERE id=? AND role='team_leader' AND status='active'",
                             (leader_id,)).fetchone()
         if not leader:
@@ -864,6 +1035,227 @@ def admin_update_account_report(report_id):
         db.commit()
         flash("Account report updated.", "success")
     return redirect(url_for("admin_reports"))
+
+
+@app.route("/account-withdrawal", methods=["GET", "POST"])
+def account_withdrawal():
+    """Let Type 1 and Type 2 users request account withdrawal; Super Admin is protected."""
+    if "user_id" not in session:
+        return redirect(url_for("login"))
+    if session.get("role") == "admin" or session.get("username", "").casefold() == SUPER_ADMIN_USERNAME.casefold():
+        flash("The designated Super Admin account cannot submit a withdrawal request.", "error")
+        return redirect(url_for("home"))
+
+    db = get_db()
+    ensure_withdrawal_tables()
+    account = db.execute(
+        "SELECT id, full_name, username, role, status FROM users WHERE id=?",
+        (session["user_id"],),
+    ).fetchone()
+    if account is None or account["status"] == "removed":
+        session.clear()
+        return redirect(url_for("login"))
+
+    if request.method == "POST":
+        reason = request.form.get("reason", "").strip()
+        if account["role"] not in ("reporter", "team_leader", "team_member"):
+            flash("This account type is not eligible to request withdrawal.", "error")
+        elif len(reason) < 20 or len(reason) > 2000:
+            flash("Please explain your reason in 20 to 2,000 characters.", "error")
+        else:
+            pending = db.execute(
+                "SELECT id FROM account_withdrawal_requests WHERE user_id=? AND status='pending'",
+                (account["id"],),
+            ).fetchone()
+            if pending:
+                flash("You already have a withdrawal request awaiting review.", "error")
+            else:
+                db.execute(
+                    "INSERT INTO account_withdrawal_requests(user_id, reason) VALUES (?, ?)",
+                    (account["id"], reason),
+                )
+                admin = db.execute(
+                    "SELECT id, email, full_name FROM users WHERE role='admin' AND username=? COLLATE NOCASE AND status='active'",
+                    (SUPER_ADMIN_USERNAME,),
+                ).fetchone()
+                if admin:
+                    db.execute(
+                        "INSERT INTO notifications(user_id, report_id, message) VALUES (?, NULL, ?)",
+                        (admin["id"], f"Account withdrawal request submitted by {account['username']} ({account['role']})."),
+                    )
+                db.commit()
+                security_audit("account_withdrawal_requested", "user", account["id"], reason[:500])
+                db.commit()
+                if admin:
+                    send_email_html(
+                        admin["email"], "COREBOUND: Account withdrawal request",
+                        "A new account withdrawal request needs review",
+                        [f"Account: {account['full_name']} ({account['username']})",
+                         f"Account type: {account_type_label(account['role'])}",
+                         f"Reason: {reason}", "Sign in to COREBOUND to approve or reject this request."],
+                        to_name=admin["full_name"],
+                    )
+                flash("Your withdrawal request was submitted. Your account remains active while it is under review.", "success")
+                return redirect(url_for("account_withdrawal"))
+
+    requests = db.execute(
+        "SELECT id, reason, status, admin_note, submitted_at, reviewed_at "
+        "FROM account_withdrawal_requests WHERE user_id=? ORDER BY submitted_at DESC, id DESC",
+        (account["id"],),
+    ).fetchall()
+    pending_request = any(r["status"] == "pending" for r in requests)
+    return render_template(
+        "account_withdrawal.html", account=account, requests=requests,
+        pending_request=pending_request,
+    )
+
+
+@app.route("/admin/withdrawal-requests")
+@admin_required
+def admin_withdrawal_requests():
+    db = get_db()
+    ensure_withdrawal_tables()
+    status_filter = request.args.get("status", "").strip()
+    q = request.args.get("q", "").strip()[:100]
+    where, params = ["1=1"], []
+    if status_filter in ("pending", "approved", "rejected"):
+        where.append("wr.status=?")
+        params.append(status_filter)
+    if q:
+        pattern = f"%{q}%"
+        where.append("(u.full_name LIKE ? OR u.username LIKE ? OR u.email LIKE ? OR wr.reason LIKE ?)")
+        params.extend([pattern] * 4)
+    rows = db.execute(
+        "SELECT wr.*, u.full_name, u.username, u.email, u.role, u.status AS account_status, "
+        "reviewer.full_name AS reviewer_name "
+        "FROM account_withdrawal_requests wr JOIN users u ON u.id=wr.user_id "
+        "LEFT JOIN users reviewer ON reviewer.id=wr.reviewed_by WHERE " + " AND ".join(where) +
+        " ORDER BY CASE wr.status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, "
+        "wr.submitted_at DESC, wr.id DESC LIMIT 500", params,
+    ).fetchall()
+    counts = {r["status"]: r["n"] for r in db.execute(
+        "SELECT status, COUNT(*) AS n FROM account_withdrawal_requests GROUP BY status"
+    )}
+    return render_template(
+        "Type_3/withdrawal_requests.html", requests=rows, counts=counts,
+        status_filter=status_filter, q=q,
+    )
+
+
+@app.route("/admin/withdrawal-requests/<int:request_id>/decision", methods=["POST"])
+@admin_required
+def admin_decide_withdrawal_request(request_id):
+    decision = request.form.get("decision", "").strip().lower()
+    note = request.form.get("admin_note", "").strip()
+    if decision not in ("approve", "reject") or len(note) > 1000:
+        flash("Choose a valid decision and keep the admin note under 1,000 characters.", "error")
+        return redirect(url_for("admin_withdrawal_requests"))
+
+    db = get_db()
+    row = db.execute(
+        "SELECT wr.id, wr.user_id, wr.status, wr.reason, u.full_name, u.username, u.email, u.role, "
+        "u.original_username, u.original_email, u.original_password_hash "
+        "FROM account_withdrawal_requests wr JOIN users u ON u.id=wr.user_id WHERE wr.id=?",
+        (request_id,),
+    ).fetchone()
+    if row is None or row["status"] != "pending":
+        flash("That withdrawal request is no longer pending.", "error")
+        return redirect(url_for("admin_withdrawal_requests"))
+    if row["role"] == "admin" or row["username"].casefold() == SUPER_ADMIN_USERNAME.casefold():
+        flash("The designated Super Admin account cannot be withdrawn.", "error")
+        return redirect(url_for("admin_withdrawal_requests"))
+
+    new_status = "approved" if decision == "approve" else "rejected"
+    try:
+        decision_update = db.execute(
+            "UPDATE account_withdrawal_requests SET status=?, admin_note=?, reviewed_by=?, reviewed_at=datetime('now') "
+            "WHERE id=? AND status='pending'",
+            (new_status, note or None, session["user_id"], request_id),
+        )
+        if decision_update.rowcount != 1:
+            db.rollback()
+            flash("That withdrawal request was already processed. Refresh the page to see its latest status.", "error")
+            return redirect(url_for("admin_withdrawal_requests"))
+        if decision == "approve":
+            if row["role"] == "team_leader":
+                # Restore the provisioned credentials and require fresh activation.
+                # Keep the user row and team ID so members, reports and history remain linked.
+                if not (row["original_username"] and row["original_email"] and row["original_password_hash"]):
+                    db.rollback()
+                    flash("This Team Leader has no saved original credentials. No changes were saved.", "error")
+                    return redirect(url_for("admin_withdrawal_requests"))
+                username_conflict = db.execute(
+                    "SELECT id FROM users WHERE id<>? AND username=? COLLATE NOCASE LIMIT 1",
+                    (row["user_id"], row["original_username"])
+                ).fetchone()
+                email_conflict = db.execute(
+                    "SELECT id FROM users WHERE id<>? AND email=? COLLATE NOCASE LIMIT 1",
+                    (row["user_id"], row["original_email"])
+                ).fetchone()
+                if username_conflict or email_conflict:
+                    db.rollback()
+                    flash("The original Team Leader username or email is now in use. Resolve the conflict before approving this withdrawal.", "error")
+                    return redirect(url_for("admin_withdrawal_requests"))
+                account_update = db.execute(
+                    "UPDATE users SET username=?, email=?, password_hash=?, status='active', "
+                    "activation_required=1, must_change_password=0, auth_version=COALESCE(auth_version,0)+1 "
+                    "WHERE id=? AND role='team_leader'",
+                    (row["original_username"], row["original_email"],
+                     row["original_password_hash"], row["user_id"])
+                )
+            else:
+                # Other account types are deactivated rather than deleted.
+                account_update = db.execute(
+                    "UPDATE users SET status='removed' WHERE id=? AND role<>'admin' "
+                    "AND username<>? COLLATE NOCASE",
+                    (row["user_id"], SUPER_ADMIN_USERNAME),
+                )
+            if account_update.rowcount != 1:
+                db.rollback()
+                flash("The account could not be reset/deactivated. No changes were saved.", "error")
+                return redirect(url_for("admin_withdrawal_requests"))
+        else:
+            db.execute(
+                "INSERT INTO notifications(user_id, report_id, message) VALUES (?, NULL, ?)",
+                (row["user_id"], "Your account withdrawal request was rejected. " + (note or "Your account remains active.")),
+            )
+        db.commit()
+    except sqlite3.Error:
+        db.rollback()
+        app.logger.exception("Could not process account withdrawal request %s", request_id)
+        flash("The request could not be processed. No changes were saved.", "error")
+        return redirect(url_for("admin_withdrawal_requests"))
+
+    security_audit(
+        "account_withdrawal_approved" if decision == "approve" else "account_withdrawal_rejected",
+        "user", row["user_id"], f"Request {request_id}; {note[:500]}",
+    )
+    db.commit()
+    if decision == "approve":
+        subject = "COREBOUND: Account withdrawal approved"
+        heading = "Your account withdrawal request was approved"
+        if row["role"] == "team_leader":
+            paragraphs = [
+                f"Hello {row['full_name']},",
+                "Your Team Leader withdrawal request was approved. Your account credentials have been restored to the original provisioned username and password.",
+                "The next login will require you to set a new username, email address and password.",
+                "Your team assignment, reports and related historical records have been retained.",
+                f"Admin note: {note or 'No additional note was provided.'}"
+            ]
+        else:
+            paragraphs = [f"Hello {row['full_name']},", "Your COREBOUND account withdrawal request has been approved. Your account is now deactivated.",
+                          "Your submitted reports and related system records are retained by COREBOUND.", f"Admin note: {note or 'No additional note was provided.'}"]
+    else:
+        subject = "COREBOUND: Account withdrawal request update"
+        heading = "Your account withdrawal request was not approved"
+        paragraphs = [f"Hello {row['full_name']},", "Your COREBOUND account remains active because your withdrawal request was rejected.",
+                      f"Admin note: {note or 'No additional note was provided.'}"]
+    send_email_html(row["email"], subject, heading, paragraphs, to_name=row["full_name"])
+    if decision == "approve" and row["role"] == "team_leader":
+        flash("Withdrawal approved. The Team Leader account has been restored to its original credentials and will require setup on its next login.", "success")
+    else:
+        flash("Withdrawal request " + ("approved. The account was deactivated." if decision == "approve" else "rejected. The account remains active."), "success")
+    return redirect(url_for("admin_withdrawal_requests"))
 
 
 @app.route("/report-account", methods=["GET", "POST"])
@@ -1011,7 +1403,7 @@ def configure_super_admin(password):
             conn.execute(
                 "INSERT INTO users (full_name, username, email, department, password_hash, role) "
                 "VALUES (?, ?, ?, ?, ?, 'admin')",
-                ("COREBOUND Super Admin", SUPER_ADMIN_USERNAME, "corebound0950@admin.local",
+                ("COREBOUND Super Admin", SUPER_ADMIN_USERNAME, "corebound0950@gmail.com",
                  "Administration", generate_password_hash(password))
             )
             conn.commit()
@@ -1033,7 +1425,7 @@ def password_problems(pw):
     problems = []
 
     if len(pw) < 6:
-        problems.append("at least 12 characters")
+        problems.append("at least 6 characters")
     if not re.search(r"[A-Z]", pw):
         problems.append("1 uppercase letter")
     if not re.search(r"[a-z]", pw):
@@ -1112,8 +1504,12 @@ def account_error(form, full_name, username, email, password, confirm, extra_fie
         return "Please complete the CAPTCHA."
 
     db = get_db()
-    if db.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone():
-        return "That username is already taken."
+    if db.execute(
+        "SELECT 1 FROM users WHERE username = ? COLLATE NOCASE "
+        "OR original_username = ? COLLATE NOCASE",
+        (username, username)
+    ).fetchone():
+        return "That username is already taken or reserved for a pre-created Team Leader."
     if db.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
         return "An account with this e-mail already exists."
     return None
@@ -1144,12 +1540,23 @@ def register():
         db.commit()
         admin_email, admin_name = super_admin_email(db)
         if admin_email:
-            send_email_html(
+            email_sent = send_email_html(
                 admin_email, "COREBOUND: New Type 1 account registered",
                 "New Type 1 account",
                 [f"Name: {full_name}", f"Username: {username}", f"Email: {email}",
                  f"Department: {department}", f"Registered: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"],
                 to_name=admin_name,
+            )
+            if email_sent:
+                app.logger.info("New reporter registration notification accepted by Brevo for Super Admin.")
+            else:
+                app.logger.error(
+                    "New reporter registration notification was NOT accepted by Brevo. "
+                    "Check BREVO_API_KEY, BREVO_SENDER_EMAIL, and Brevo transactional logs."
+                )
+        else:
+            app.logger.error(
+                "New reporter registration email skipped: configure COREBOUND_ADMIN_EMAIL in .env."
             )
         flash("Account created. You can log in now.", "success")
         return redirect(url_for("login"))
@@ -1158,74 +1565,16 @@ def register():
     return render_template("register.html", form=form), 400
 
 
-# Territories (buildings or campus locations) that do not have a team leader yet
-FREE_TERRITORIES_SQL = (
-    "SELECT t.id, t.name FROM territories t "
-    "WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.role = 'team_leader' AND u.territory_id = t.id) "
-    "AND NOT EXISTS (SELECT 1 FROM leader_applications a WHERE a.territory_id=t.id AND a.status='pending') "
-    "ORDER BY t.name"
-)
-
-
+# Type 2 Team Leader accounts are provisioned in advance; public applications are disabled.
 @app.route("/register/leader", methods=["GET", "POST"])
 def register_leader():
-    """Team Leader (Type 2) registration. The leader picks the building or location to handle."""
-    db = get_db()
-    territories = db.execute(FREE_TERRITORIES_SQL).fetchall()
-
-    def page(form, status=200):
-        return render_template("Type_2/leader/register.html", form=form, territories=territories), status
-
-    if request.method == "GET":
-        return page({})
-
-    form = request.form
-    full_name = form.get("full_name", "").strip()
-    username = form.get("username", "").strip()
-    email = form.get("email", "").strip().lower()
-    password = form.get("password", "")
-    confirm = form.get("confirm_password", "")
-    territory_id = form.get("territory_id", "").strip()
-
-    error = account_error(form, full_name, username, email, password, confirm, [territory_id])
-    territory = next((t for t in territories if str(t["id"]) == territory_id), None)
-    if error is None and territory is None:
-        error = "That building or location is not available. Please choose another one."
-
-    if error is None:
-        try:
-            db.execute(
-                "INSERT INTO leader_applications "
-                "(full_name, username, email, department, password_hash, territory_id) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (full_name, username, email, territory["name"],
-                 generate_password_hash(password), territory["id"]),
-            )
-            db.commit()
-        except sqlite3.IntegrityError:
-            db.rollback()
-            error = "Someone just submitted an application for that username, email, or location. Please check your details and try again."
-        else:
-            admin_email, admin_name = super_admin_email(db)
-            if admin_email:
-                send_email_html(
-                    admin_email, "COREBOUND: Team Leader application needs review",
-                    "New Team Leader application",
-                    [f"Applicant: {full_name}", f"Username: {username}", f"Email: {email}",
-                     f"Requested building/location: {territory['name']}",
-                     "Open the COREBOUND Super Admin dashboard to approve or deny this application."],
-                    to_name=admin_name,
-                )
-            flash("Your application was submitted and is pending Super Admin approval. You will receive an email with the decision.", "success")
-            return redirect(url_for("login"))
-
-    flash(error, "error")
-    return page(form, 400)
+    flash("Type 2 Team Leader accounts are pre-created by the Super Admin. Public registration is unavailable.", "error")
+    return redirect(url_for("login"))
 
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    recaptcha_site_key = os.environ.get("RECAPTCHA_SITE_KEY", "")
+    recaptcha_site_key = RECAPTCHA_SITE_KEY
 
     if request.method == "GET":
         return render_template(
@@ -1334,46 +1683,191 @@ def login():
     session["role"] = user["role"]
     session["full_name"] = user["full_name"]
     session["username"] = user["username"]
-    session["must_change_password"] = (
-        bool(user["must_change_password"])
-        if "must_change_password" in user.keys()
-        else False
-    )
+    session["auth_version"] = int(user["auth_version"]) if "auth_version" in user.keys() else 0
     session["show_skeleton"] = True
     session.permanent = bool(form.get("remember"))
 
     return redirect(url_for("home"))
 
 
-@app.route("/change-password", methods=["GET", "POST"])
-def change_password():
-    if "user_id" not in session:
+
+@app.route("/leader/account-setup", methods=["GET", "POST"])
+def leader_account_setup():
+    """Require pre-created Team Leaders to set their own username, email and password."""
+    if "user_id" not in session or session.get("role") != "team_leader":
         return redirect(url_for("login"))
-    if not session.get("must_change_password"):
+
+    db = get_db()
+    user = db.execute(
+        "SELECT id, full_name, username, email, role, status, activation_required, original_username "
+        "FROM users WHERE id=? AND role='team_leader'",
+        (session["user_id"],)
+    ).fetchone()
+    if user is None or user["status"] == "removed":
+        session.clear()
+        return redirect(url_for("login"))
+    if not user["activation_required"]:
         return redirect(url_for("home"))
+
     if request.method == "POST":
-        current = request.form.get("current_password", "")
-        new_password = request.form.get("new_password", "")
+        username = request.form.get("username", "").strip()
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
         confirm = request.form.get("confirm_password", "")
-        user = get_db().execute("SELECT password_hash FROM users WHERE id=?", (session["user_id"],)).fetchone()
-        problems = password_problems(new_password)
-        if not user or not check_password_hash(user["password_hash"], current):
-            flash("Current temporary password is incorrect.", "error")
-        elif problems:
-            flash("New password needs " + ", ".join(problems) + ".", "error")
-        elif new_password != confirm:
-            flash("New passwords do not match.", "error")
-        elif check_password_hash(user["password_hash"], new_password):
-            flash("Choose a password different from the temporary password.", "error")
-        else:
-            db = get_db()
-            db.execute("UPDATE users SET password_hash=?, must_change_password=0 WHERE id=?",
-                       (generate_password_hash(new_password), session["user_id"]))
-            db.commit()
-            session["must_change_password"] = False
-            flash("Password changed successfully.", "success")
-            return redirect(url_for("home"))
-    return render_template("change_password.html")
+
+        errors = []
+        if not USERNAME_RE.fullmatch(username):
+            errors.append("Username must be 4–20 characters: letters, numbers, _ or .")
+        if username.casefold() == SUPER_ADMIN_USERNAME.casefold():
+            errors.append("That username is reserved.")
+        if user["original_username"] and username.casefold() == user["original_username"].casefold():
+            errors.append("Choose a new username different from your original assigned username.")
+        if not EMAIL_RE.fullmatch(email):
+            errors.append("Enter a valid email address.")
+        problems = password_problems(password)
+        if problems:
+            errors.append("Password needs " + ", ".join(problems) + ".")
+        if password != confirm:
+            errors.append("The passwords do not match.")
+
+        conflict = db.execute(
+            "SELECT id FROM users WHERE id<>? AND "
+            "(username=? COLLATE NOCASE OR email=? COLLATE NOCASE "
+            "OR original_username=? COLLATE NOCASE) LIMIT 1",
+            (user["id"], username, email, username)
+        ).fetchone()
+        if conflict:
+            errors.append("That username or email is already in use or reserved.")
+
+        if errors:
+            for error in errors:
+                flash(error, "error")
+            return render_template("leader_account_setup.html", account=user, form=request.form), 400
+
+        db.execute(
+            "UPDATE users SET username=?, email=?, password_hash=?, "
+            "activation_required=0, must_change_password=0 "
+            "WHERE id=? AND role='team_leader' AND activation_required=1",
+            (username, email, generate_password_hash(password), user["id"])
+        )
+        db.commit()
+        session["username"] = username
+        session["full_name"] = user["full_name"]
+        security_audit(
+            "team_leader_account_activated", "user", user["id"],
+            "Team Leader completed first-login username, email and password setup."
+        )
+        db.commit()
+        flash("Your Team Leader account is activated. Welcome to COREBOUND.", "success")
+        return redirect(url_for("home"))
+
+    return render_template("leader_account_setup.html", account=user, form={})
+
+
+# ------------------------------------------------------------------
+# Forgot-password / email password-reset workflow
+# ------------------------------------------------------------------
+def ensure_password_reset_table():
+    db = get_db()
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS password_reset_tokens (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+    """)
+    db.commit()
+
+
+@app.route("/forgot-password", methods=["GET", "POST"])
+def forgot_password():
+    if request.method == "GET":
+        return render_template("forgot_password.html")
+
+    email = request.form.get("email", "").strip().lower()
+    # Always show the same response to avoid revealing whether an account exists.
+    generic_message = "If an account with that email exists, a password-reset link has been sent."
+    if not EMAIL_RE.fullmatch(email):
+        flash(generic_message, "success")
+        return redirect(url_for("forgot_password"))
+
+    db = get_db()
+    ensure_password_reset_table()
+    user = db.execute(
+        "SELECT id, full_name, email, status FROM users WHERE email=? COLLATE NOCASE",
+        (email,)
+    ).fetchone()
+
+    if user and user["status"] != "removed":
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        db.execute("DELETE FROM password_reset_tokens WHERE user_id=?", (user["id"],))
+        db.execute(
+            "INSERT INTO password_reset_tokens(user_id, token_hash, expires_at) "
+            "VALUES (?, ?, datetime('now','+1 hour'))",
+            (user["id"], token_hash)
+        )
+        db.commit()
+
+        reset_url = url_for("reset_password", token=raw_token, _external=True)
+        sent = send_email_html(
+            user["email"],
+            "COREBOUND: Reset your password",
+            "Password reset request",
+            [
+                f"Hello {user['full_name']},",
+                "We received a request to reset your COREBOUND password.",
+                f"Use this link within one hour: {reset_url}",
+                "If you did not request this reset, you can ignore this email. Your password will remain unchanged."
+            ],
+            to_name=user["full_name"]
+        )
+        if not sent:
+            app.logger.error("Password reset email was not accepted by Brevo for user ID %s.", user["id"])
+    flash(generic_message, "success")
+    return redirect(url_for("forgot_password"))
+
+
+@app.route("/reset-password/<token>", methods=["GET", "POST"])
+def reset_password(token):
+    ensure_password_reset_table()
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    db = get_db()
+    record = db.execute(
+        "SELECT pr.user_id FROM password_reset_tokens pr "
+        "JOIN users u ON u.id=pr.user_id "
+        "WHERE pr.token_hash=? AND pr.expires_at > datetime('now') AND u.status<>'removed'",
+        (token_hash,)
+    ).fetchone()
+
+    if record is None:
+        flash("This password-reset link is invalid or has expired. Request a new one.", "error")
+        return redirect(url_for("forgot_password"))
+
+    if request.method == "GET":
+        return render_template("reset_password.html", token=token)
+
+    password = request.form.get("password", "")
+    confirm = request.form.get("confirm_password", "")
+    problems = password_problems(password)
+    if problems:
+        flash("Password needs " + ", ".join(problems) + ".", "error")
+        return render_template("reset_password.html", token=token), 400
+    if password != confirm:
+        flash("The passwords do not match.", "error")
+        return render_template("reset_password.html", token=token), 400
+
+    db.execute(
+        "UPDATE users SET password_hash=?, must_change_password=0 WHERE id=?",
+        (generate_password_hash(password), record["user_id"])
+    )
+    db.execute("DELETE FROM password_reset_tokens WHERE user_id=?", (record["user_id"],))
+    db.commit()
+    flash("Your password has been reset. You can now log in.", "success")
+    return redirect(url_for("login"))
 
 
 # Which dashboard each role sees (paths are inside templates/)
@@ -1453,11 +1947,18 @@ def reporter_context(user_id):
         return None
     db = get_db()
 
+    # The dashboard is an active-work overview. Resolved and rejected reports
+    # remain available in My Reports, but are intentionally excluded here.
     counts = dict.fromkeys(GROUP_ORDER, 0)
     for row in db.execute(
-        "SELECT status, COUNT(*) AS n FROM reports WHERE reporter_id = ? GROUP BY status", (user_id,)
+        "SELECT status, COUNT(*) AS n FROM reports "
+        "WHERE reporter_id = ? AND status NOT IN ('resolved', 'invalid') "
+        "GROUP BY status",
+        (user_id,),
     ):
-        counts[STATUS_GROUPS[row["status"]]] += row["n"]
+        group = STATUS_GROUPS.get(row["status"])
+        if group in counts:
+            counts[group] += row["n"]
     total = sum(counts.values())
     percent = {k: (round(v * 100 / total) if total else 0) for k, v in counts.items()}
 
@@ -1475,7 +1976,8 @@ def reporter_context(user_id):
     recent = []
     for r in db.execute(
         "SELECT ticket_no, title, location_text, status, updated_at FROM reports "
-        "WHERE reporter_id = ? ORDER BY created_at DESC, id DESC LIMIT 5", (user_id,)
+        "WHERE reporter_id = ? AND status NOT IN ('resolved', 'invalid') "
+        "ORDER BY created_at DESC, id DESC LIMIT 5", (user_id,)
     ):
         recent.append({
             "ticket_no": r["ticket_no"], "issue": r["title"], "location": r["location_text"],
@@ -1573,12 +2075,23 @@ def report():
     if context is None:
         session.clear()
         return redirect(url_for("login"))
-    departments = db.execute("SELECT id, name, territory_id FROM departments ORDER BY name").fetchall()
+    # Only show departments whose territory currently has an active Team Leader.
+    departments = db.execute(
+        "SELECT d.id, d.name, d.territory_id FROM departments d "
+        "WHERE EXISTS (SELECT 1 FROM users u WHERE u.role='team_leader' "
+        "AND u.status='active' AND u.territory_id=d.territory_id) "
+        "ORDER BY d.name"
+    ).fetchall()
+    category_department_map = {}
+    for category_key, territory_id in CATEGORY_TERRITORY_MAP.items():
+        matched = next((d for d in departments if int(d["territory_id"]) == territory_id), None)
+        if matched:
+            category_department_map[category_key] = int(matched["id"])
 
     def page(form, status=200, duplicate_matches=None, duplicate_override=False):
         return render_template(
             "Type_1/report_template.html", form=form, departments=departments,
-            categories=CATEGORIES, today=datetime.now().strftime("%Y-%m-%d"),
+            categories=CATEGORIES, category_department_map=category_department_map, today=datetime.now().strftime("%Y-%m-%d"),
             duplicate_matches=duplicate_matches or [], duplicate_override=duplicate_override, **context
         ), status
 
@@ -1606,6 +2119,8 @@ def report():
         error = "Choose a category."
     elif department is None:
         error = "Choose a department."
+    elif category in CATEGORY_TERRITORY_MAP and int(department["territory_id"]) != CATEGORY_TERRITORY_MAP[category]:
+        error = "The selected category must be routed to its designated department."
     elif len(description) < 10 or len(description) > 1000:
         error = "The description must be 10 to 1000 characters."
     else:
@@ -2157,8 +2672,8 @@ def leader_add_member():
     error = account_error(form, full_name, username, email, password, confirm)
     if error is None:
         db.execute(
-            "INSERT INTO users (full_name, username, email, department, password_hash, role, territory_id, leader_id, must_change_password) "
-            "VALUES (?, ?, ?, ?, ?, 'team_member', ?, ?, 1)",
+            "INSERT INTO users (full_name, username, email, department, password_hash, role, territory_id, leader_id) "
+            "VALUES (?, ?, ?, ?, ?, 'team_member', ?, ?)",
             (full_name, username, email, territory["name"], generate_password_hash(password),
              territory["id"], leader_id))
         db.commit()
@@ -2166,11 +2681,11 @@ def leader_add_member():
             email, "Your COREBOUND team member account",
             "Your team member account is ready",
             [f"Hello {full_name}, your COREBOUND team member account has been created.",
-             f"Username: {username}", f"Temporary password: {password}",
-             "For security, you must change this temporary password immediately after your first login. Do not share these credentials with anyone."],
+             f"Username: {username}", f"Password: {password}",
+             "Keep these login credentials private and do not share them with anyone."],
             to_name=full_name,
         )
-        flash(f"{full_name} was added to your team. COREBOUND attempted to email the username and temporary password.", "success")
+        flash(f"{full_name} was added to your team. COREBOUND attempted to email the username and login password.", "success")
         return redirect(url_for("leader_team" if form.get("from") == "team" else "home"))
 
     flash(error, "error")
@@ -2642,95 +3157,49 @@ def logout():
 
 
 # ------------------------------------------------------------------
-# Locations fill the Team Leader registration form:  flask --app app add-territory
-# Departments fill the dropdown in the report form:  flask --app app add-department
+# Type 2 operational teams. The legacy SQLite table/column names are retained
+# internally to avoid destructive changes to existing report and assignment FKs.
+# They now represent the five teams, never campus locations.
 # ------------------------------------------------------------------
-@app.cli.command("add-territory")
-@click.option("--name", prompt="Building or location name")
-def add_territory(name):
-    """Add a building or campus location that a Team Leader can be assigned to."""
-    with sqlite3.connect(DB_PATH) as conn:
-        try:
-            conn.execute("INSERT INTO territories (name) VALUES (?)", (name.strip(),))
-        except sqlite3.IntegrityError:
-            raise click.ClickException("That location already exists.")
-    click.echo("Location added.")
-
-
-@app.cli.command("add-department")
-@click.option("--name", prompt="Department name")
-@click.option("--territory", prompt="Territory (campus area) that handles it")
-def add_department(name, territory):
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("INSERT OR IGNORE INTO territories (name) VALUES (?)", (territory.strip(),))
-        territory_id = conn.execute(
-            "SELECT id FROM territories WHERE name = ?", (territory.strip(),)
-        ).fetchone()[0]
-        try:
-            conn.execute("INSERT INTO departments (name, territory_id) VALUES (?, ?)",
-                         (name.strip(), territory_id))
-        except sqlite3.IntegrityError:
-            raise click.ClickException("That department already exists.")
-    click.echo("Department added.")
-
-
-# Buildings and campus locations. Each one can have one Team Leader.
-LOCATIONS = [
-    "PMF Building", "HRDC", "HUM Building", "ITSO",
-    "Computer Laboratories Main Campus", "Computer Laboratories YoungField Campus",
-    "Student Center", "Montejo Building", "ORC Building", "IGP Canteen",
-    "Extension Building", "GYM", "Alba Hall", "Conversion Building",
-    "ACAD Building", "LNU Cafe", "LNU Hostel", "LNU Library",
-    "LNU Wellness-Center", "LNU ILS Building", "LNU Dormitory", "LNU Museum",
+TEAMS = [
+    "Facilities & Building Maintenance",
+    "IT & Hardware Support",
+    "Electrical & Engineering",
+    "Environmental Health & Safety (EHS)",
+    "Workplace Operations / Office Admin",
 ]
 
 
-def seed_locations(only_if_empty=False):
-    """Add the LOCATIONS above. Names that already exist are skipped. Returns how many were added."""
+def seed_teams():
     with sqlite3.connect(DB_PATH) as conn:
-        if only_if_empty and conn.execute("SELECT COUNT(*) FROM territories").fetchone()[0]:
-            return 0
-        before = conn.total_changes
-        conn.executemany("INSERT OR IGNORE INTO territories (name) VALUES (?)", [(n,) for n in LOCATIONS])
-        return conn.total_changes - before
-
-
-@app.cli.command("seed-locations")
-def seed_locations_command():
-    """Add the campus buildings and locations (safe to run again)."""
-    click.echo(f"{seed_locations()} location(s) added.")
-
-
-# Apply schema.sql on every start. Every statement uses IF NOT EXISTS, so existing data
-# is kept and any new tables are simply added.
-init_db()
-with app.app_context():
-    ensure_admin_tables()
-# A brand-new database gets the campus locations automatically.
-seed_locations(only_if_empty=True)
-
-
-def seed_departments_from_territories():
-    """Ensure every leader-assignment territory is selectable in the report form.
-
-    Department options use the same names and territory IDs as the locations
-    assigned to team leaders. Safe to run on every startup.
-    """
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO departments (name, territory_id) "
-            "SELECT name, id FROM territories ORDER BY name"
-        )
+        conn.executemany("INSERT OR IGNORE INTO territories (name) VALUES (?)", [(n,) for n in TEAMS])
         conn.commit()
 
 
-# Keep the reporter's Department dropdown aligned with the Team Leader locations.
-# Vercel's deployed source filesystem is read-only. Do not perform this startup
-# write there; run the seeding step against a writable database during deployment
-# or use a persistent external database for production. Local development keeps
-# the original automatic seeding behavior.
-if not os.environ.get("VERCEL"):
-    seed_departments_from_territories()
+@app.cli.command("seed-teams")
+def seed_teams_command():
+    seed_teams()
+    click.echo("The five COREBOUND Type 2 teams are configured.")
+
+
+def seed_departments_from_territories():
+    """Keep report routing options limited to the five operational teams."""
+    with sqlite3.connect(DB_PATH) as conn:
+        for name in TEAMS:
+            row = conn.execute("SELECT id FROM territories WHERE name=?", (name,)).fetchone()
+            if row:
+                conn.execute("INSERT OR IGNORE INTO departments (name, territory_id) VALUES (?, ?)", (name, row[0]))
+        conn.commit()
+
+
+init_db()
+with app.app_context():
+    ensure_admin_tables()
+seed_teams()
+seed_departments_from_territories()
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    # Local development server only. Do not expose the Flask debugger publicly.
+    debug_mode = os.environ.get("FLASK_DEBUG", "1").strip().lower() in ("1", "true", "yes")
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host="127.0.0.1", port=port, debug=debug_mode)

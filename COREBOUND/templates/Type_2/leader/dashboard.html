@@ -164,7 +164,10 @@
   .member { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; font-size: .88rem; }
   .member b { display: block; font-size: .95rem; }
   .member small { display: block; color: var(--muted); overflow-wrap: anywhere; }
-  .member .load { margin-top: 6px; font-weight: 600; color: var(--blue); }
+  .member .load { margin-top: 8px; display:flex; align-items:center; justify-content:space-between; gap:10px; font-weight:600; color:var(--blue); }
+  .workload-note { margin:-5px 0 14px; color:var(--muted); font-size:.82rem; }
+  .member .load-count { display:inline-flex; align-items:center; padding:3px 9px; border-radius:999px; background:#edf6fc; border:1px solid #d5e7f2; font-size:.78rem; white-space:nowrap; }
+  .result-count { margin:0 0 12px; color:var(--muted); font-size:.82rem; }
   .muted { color: var(--muted); }
   .assign { margin-top: 18px; padding: 14px; background: #f1f9fc; border: 1px solid #cfe9ef; border-radius: 10px; }
   .assign label, .field label { display: block; font-size: .8rem; font-weight: 600; margin-bottom: 6px; }
@@ -303,6 +306,7 @@
         {% endif %}
 
         {% if reports %}
+        <p class="result-count">Showing {{ reports|length }} report{{ '' if reports|length == 1 else 's' }} on this page{% if matched > reports|length %} · {{ matched }} matching reports in total{% endif %}.</p>
         <div class="table-scroll">
           <table style="min-width: 980px">
             <thead><tr><th>Ticket</th><th>Issue</th><th>Department</th><th>Location</th><th>Reported by</th><th>Submitted</th><th>Status</th><th>Assigned to</th><th><span class="sr-only">Actions</span></th></tr></thead>
@@ -341,17 +345,17 @@
 
       <section class="panel" id="team" aria-label="My team">
         <div class="panel-head">
-          <h3>My Team ({{ members|length }})</h3>
+          <div><h3>My Team ({{ members|length }})</h3><p class="workload-note">Members are listed from the fewest open tasks to the most, helping you distribute new assignments fairly.</p></div>
           <span><a class="ghost" href="/leader/team" style="text-decoration:none;display:inline-block">Manage team</a> <button type="button" class="primary" id="addMemberBtn">Add team member</button></span>
         </div>
         {% if members %}
           <div class="members">
-            {% for m in members %}
+            {% for m in members|sort(attribute="open_tasks") %}
               <div class="member">
                 <b>{{ m.full_name }}</b>
                 <small>@{{ m.username }}</small>
                 <small>{{ m.email }}</small>
-                <div class="load">{{ m.open_tasks }} open task{{ '' if m.open_tasks == 1 else 's' }}</div>
+                <div class="load"><span>Current workload</span><span class="load-count">{{ m.open_tasks }} open task{{ '' if m.open_tasks == 1 else 's' }}</span></div>
               </div>
             {% endfor %}
           </div>
@@ -469,7 +473,8 @@
     var sel = el("select"); sel.id = "memberSel";
     var first = el("option", null, "Choose a team member"); first.value = ""; first.disabled = true; first.selected = !d.member_id;
     sel.appendChild(first);
-    d.members.forEach(function (m) {
+    // Recommend the least-loaded active team member first; the leader can still choose anyone.
+    d.members.slice().sort(function (a, b) { return a.open_tasks - b.open_tasks || a.name.localeCompare(b.name); }).forEach(function (m) {
       var o = el("option", null, m.name + " (" + m.open_tasks + " open)");
       o.value = m.id; if (m.id === d.member_id) o.selected = true;
       sel.appendChild(o);

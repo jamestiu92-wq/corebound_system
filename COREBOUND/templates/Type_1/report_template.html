@@ -397,6 +397,32 @@
 (function () {
   "use strict";
 
+  // Select the responsible active department when a report category is chosen.
+  var categorySelect = document.getElementById("category");
+  var departmentSelect = document.getElementById("department_id");
+  var categoryDepartmentMap = {{ category_department_map|tojson }};
+  var originalDepartmentOptions = Array.prototype.slice.call(departmentSelect.options);
+
+  function syncDepartmentToCategory() {
+    var selectedCategory = categorySelect.value;
+    var targetDepartmentId = categoryDepartmentMap[selectedCategory];
+    departmentSelect.disabled = false;
+
+    if (targetDepartmentId) {
+      departmentSelect.value = String(targetDepartmentId);
+      Array.prototype.forEach.call(departmentSelect.options, function (option) {
+        option.disabled = option.value !== String(targetDepartmentId) && option.value !== "";
+      });
+    } else {
+      // "Other" allows the reporter to choose any staffed department.
+      Array.prototype.forEach.call(departmentSelect.options, function (option) { option.disabled = false; });
+      departmentSelect.value = "";
+    }
+  }
+
+  categorySelect.addEventListener("change", syncDepartmentToCategory);
+  if (categorySelect.value) syncDepartmentToCategory();
+
   // ---- Dropdowns (notifications and user menu) ----
   var pairs = [["bellBtn", "bellMenu"], ["userBtn", "userMenu"]];
   function closeAll() {
