@@ -1335,7 +1335,7 @@ def login():
         FROM login_attempts
         WHERE (username_key=? OR ip_key=?)
           AND succeeded=0
-          AND attempted_at >= (CURRENT_TIMESTAMP - INTERVAL '15 minutes')
+          AND attempted_at::timestamptz >= (CURRENT_TIMESTAMP - INTERVAL '15 minutes')
         """,
         (username_key, ip_key)
     ).fetchone()[0]
@@ -1412,7 +1412,7 @@ def login():
     )
 
     db.execute(
-        "DELETE FROM login_attempts WHERE attempted_at < (CURRENT_TIMESTAMP - INTERVAL '30 days')"
+        "DELETE FROM login_attempts WHERE attempted_at::timestamptz < (CURRENT_TIMESTAMP - INTERVAL '30 days')"
     )
     db.commit()
 
