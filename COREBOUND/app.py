@@ -15,7 +15,7 @@ Run:  python app.py
 import os
 import difflib
 import re
-import sqlite3
+import pg_compat as sqlite3
 import uuid
 import json
 import html
@@ -36,8 +36,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Load local-only configuration from .env; real environment variables take precedence.
 load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
 
-DB_PATH = os.path.join(BASE_DIR, "database.db")
-SCHEMA_PATH = os.path.join(BASE_DIR, "schema.sql")
+DATABASE_URL = os.environ.get("DATABASE_URL") or os.environ.get("SUPABASE_DB_URL", "")
+DB_PATH = "supabase-postgres"  # legacy argument consumed by pg_compat; no local database file is used
 
 app = Flask(__name__)   # templates/ and static/ are picked up automatically
 def load_secret_key():
@@ -51,6 +51,8 @@ def load_secret_key():
             )
         return secret_key
 
+    if os.environ.get("VERCEL"):
+        raise RuntimeError("FLASK_SECRET_KEY must be configured in Vercel Environment Variables.")
     # Local development: use the existing secret-key file.
     path = os.path.join(BASE_DIR, ".flask_secret_key")
 
@@ -78,13 +80,46 @@ def load_secret_key():
 app.secret_key = load_secret_key()
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["SESSION_COOKIE_SECURE"] = os.environ.get("COOKIE_SECURE", "0").lower() in ("1", "true", "yes")
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("COOKIE_SECURE", "1" if os.environ.get("VERCEL") else "0").lower() in ("1", "true", "yes")
 app.config["SESSION_COOKIE_NAME"] = "corebound_session"
 app.config["MAX_CONTENT_LENGTH"] = 6 * 1024 * 1024
 app.permanent_session_lifetime = timedelta(days=14)   # used by "Remember me"
 
-UPLOAD_DIR = os.path.join(BASE_DIR, "static", "uploads")
+UPLOAD_DIR = os.path.join(BASE_DIR, "static", "uploads")  # local fallback only
 MAX_PHOTO_BYTES = 5 * 1024 * 1024
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+SUPABASE_STORAGE_BUCKET = os.environ.get("SUPABASE_STORAGE_BUCKET", "corebound-uploads")
+
+
+def upload_to_supabase_storage(file_storage, object_name):
+    """Upload an image to a public Supabase Storage bucket and return its public URL."""
+    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+        raise RuntimeError("Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY for image uploads.")
+    content = file_storage.read()
+    file_storage.stream.seek(0)
+    content_type = file_storage.mimetype or "application/octet-stream"
+    safe_name = urllib.parse.quote(object_name, safe="/")
+    endpoint = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_STORAGE_BUCKET}/{safe_name}"
+    req = urllib.request.Request(endpoint, data=content, method="POST", headers={
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Content-Type": content_type,
+        "x-upsert": "true",
+    })
+    with urllib.request.urlopen(req, timeout=25) as response:
+        if not 200 <= response.status < 300:
+            raise RuntimeError(f"Supabase Storage upload failed ({response.status}).")
+    return f"{SUPABASE_URL}/storage/v1/object/public/{SUPABASE_STORAGE_BUCKET}/{safe_name}"
+
+
+def asset_url(path):
+    if not path:
+        return None
+    if str(path).startswith(("https://", "http://")):
+        return str(path)
+    return url_for("static", filename=str(path))
+
 CATEGORIES = [
     ("building", "Building / Structural Damage"),
     ("electrical", "Electrical"),
@@ -225,9 +260,7 @@ def super_admin_email(db):
 # ------------------------------------------------------------------
 def get_db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        g.db = sqlite3.connect(DATABASE_URL)
     return g.db
 
 
@@ -239,63 +272,8 @@ def close_db(_exc):
 
 
 def init_db():
-    """Safely initialize or upgrade the existing COREBOUND SQLite database.
-
-    SQLite CREATE TABLE IF NOT EXISTS does not add columns to existing tables.
-    Add compatibility columns first, then execute the canonical schema so its
-    indexes and triggers can be created without deleting existing records.
-    """
-    if not os.path.isfile(SCHEMA_PATH):
-        raise FileNotFoundError(f"COREBOUND schema file was not found: {SCHEMA_PATH}")
-
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                full_name TEXT NOT NULL,
-                username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                department TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                role TEXT NOT NULL DEFAULT 'reporter'
-                    CHECK (role IN ('reporter','team_leader','team_member','admin')),
-                territory_id INTEGER,
-                leader_id INTEGER,
-                status TEXT NOT NULL DEFAULT 'active'
-                    CHECK (status IN ('active','warned','removed')),
-                warning_count INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )
-        """)
-        user_columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
-        compatibility_columns = (
-            ("original_username", "TEXT"),
-            ("original_email", "TEXT"),
-            ("original_password_hash", "TEXT"),
-            ("activation_required", "INTEGER NOT NULL DEFAULT 0"),
-            ("auth_version", "INTEGER NOT NULL DEFAULT 0"),
-            ("must_change_password", "INTEGER NOT NULL DEFAULT 0"),
-        )
-        for column, definition in compatibility_columns:
-            if column not in user_columns:
-                conn.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
-
-        # Store original leader credentials as hashes; do not alter other users.
-        conn.execute("""
-            UPDATE users
-               SET original_username = username,
-                   original_email = email,
-                   original_password_hash = password_hash,
-                   activation_required = 1
-             WHERE role = 'team_leader'
-               AND original_username IS NULL
-        """)
-        with open(SCHEMA_PATH, encoding="utf-8") as schema_file:
-            conn.executescript(schema_file.read())
-        conn.commit()
-
-
+    """No-op: COREBOUND schema is already installed in Supabase PostgreSQL."""
+    return None
 
 
 # ------------------------------------------------------------------
@@ -309,222 +287,29 @@ ACCOUNT_REPORT_STATUSES = {
 
 
 def ensure_admin_tables():
-    """Idempotent migration for existing SQLite databases."""
-    db = get_db()
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS account_reports (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            reported_user_id INTEGER NOT NULL,
-            reporter_id INTEGER NOT NULL,
-            reason TEXT NOT NULL,
-            description TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending'
-                CHECK (status IN ('pending','under_review','resolved','dismissed')),
-            admin_note TEXT,
-            reviewed_by INTEGER,
-            created_at TEXT NOT NULL DEFAULT (datetime('now')),
-            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-            FOREIGN KEY (reported_user_id) REFERENCES users(id),
-            FOREIGN KEY (reporter_id) REFERENCES users(id),
-            FOREIGN KEY (reviewed_by) REFERENCES users(id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_account_reports_status
-            ON account_reports(status, created_at DESC);
-        CREATE TRIGGER IF NOT EXISTS trg_only_designated_admin_insert
-        BEFORE INSERT ON users
-        WHEN NEW.role = 'admin'
-          AND (NEW.username COLLATE NOCASE <> 'COREBOUND0950'
-               OR EXISTS (SELECT 1 FROM users WHERE role = 'admin'))
-        BEGIN
-            SELECT RAISE(ABORT, 'Only the designated Super Admin account is allowed.');
-        END;
-        CREATE TRIGGER IF NOT EXISTS trg_only_designated_admin_update
-        BEFORE UPDATE OF role, username ON users
-        WHEN NEW.role = 'admin'
-          AND (NEW.username COLLATE NOCASE <> 'COREBOUND0950'
-               OR EXISTS (SELECT 1 FROM users WHERE role = 'admin' AND id <> NEW.id))
-        BEGIN
-            SELECT RAISE(ABORT, 'Only the designated Super Admin account is allowed.');
-        END;
-    """)
-    db.commit()
+    """No-op: required table/schema is provisioned in Supabase."""
+    return None
 
 
 def ensure_withdrawal_tables():
-    """Create account-withdrawal request storage without changing existing users."""
-    db = get_db()
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS account_withdrawal_requests (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            reason TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending'
-                CHECK (status IN ('pending','approved','rejected')),
-            admin_note TEXT,
-            reviewed_by INTEGER,
-            submitted_at TEXT NOT NULL DEFAULT (datetime('now')),
-            reviewed_at TEXT,
-            FOREIGN KEY (user_id) REFERENCES users(id),
-            FOREIGN KEY (reviewed_by) REFERENCES users(id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_status
-            ON account_withdrawal_requests(status, submitted_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_user
-            ON account_withdrawal_requests(user_id, submitted_at DESC);
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_one_pending_withdrawal_per_user
-            ON account_withdrawal_requests(user_id) WHERE status='pending';
-    """)
-    db.commit()
+    """No-op: required table/schema is provisioned in Supabase."""
+    return None
 
 
 def ensure_feature_tables():
-    """Idempotent migration for the seven report workflow enhancements."""
-    db = get_db()
-    # Existing installations created before these columns existed are migrated in place.
-    columns = {r[1] for r in db.execute("PRAGMA table_info(reports)")}
-    for name, definition in (
-        ("due_at", "TEXT"), ("overdue_alerted_at", "TEXT"),
-        ("before_photo_path", "TEXT"), ("after_photo_path", "TEXT"),
-    ):
-        if name not in columns:
-            db.execute(f"ALTER TABLE reports ADD COLUMN {name} {definition}")
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS report_progress_updates (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            report_id INTEGER NOT NULL,
-            user_id INTEGER NOT NULL,
-            message TEXT NOT NULL,
-            evidence_path TEXT,
-            created_at TEXT NOT NULL DEFAULT (datetime('now')),
-            FOREIGN KEY (report_id) REFERENCES reports(id) ON DELETE CASCADE,
-            FOREIGN KEY (user_id) REFERENCES users(id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_progress_report ON report_progress_updates(report_id, created_at);
-        CREATE INDEX IF NOT EXISTS idx_reports_due ON reports(due_at, status);
-        CREATE TABLE IF NOT EXISTS report_assignment_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            report_id INTEGER NOT NULL,
-            actor_id INTEGER,
-            previous_leader_id INTEGER,
-            new_leader_id INTEGER,
-            previous_member_id INTEGER,
-            new_member_id INTEGER,
-            note TEXT NOT NULL DEFAULT '',
-            changed_at TEXT NOT NULL DEFAULT (datetime('now')),
-            FOREIGN KEY (report_id) REFERENCES reports(id) ON DELETE CASCADE,
-            FOREIGN KEY (actor_id) REFERENCES users(id),
-            FOREIGN KEY (previous_leader_id) REFERENCES users(id),
-            FOREIGN KEY (new_leader_id) REFERENCES users(id),
-            FOREIGN KEY (previous_member_id) REFERENCES users(id),
-            FOREIGN KEY (new_member_id) REFERENCES users(id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_assignment_history_report ON report_assignment_history(report_id, changed_at);
-        CREATE TABLE IF NOT EXISTS login_attempts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username_key TEXT NOT NULL,
-            ip_key TEXT NOT NULL,
-            succeeded INTEGER NOT NULL DEFAULT 0,
-            attempted_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-        CREATE INDEX IF NOT EXISTS idx_login_attempts_time ON login_attempts(username_key, ip_key, attempted_at);
-        CREATE TABLE IF NOT EXISTS security_audit_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            actor_id INTEGER,
-            action TEXT NOT NULL,
-            target_type TEXT,
-            target_id INTEGER,
-            detail TEXT,
-            ip_address TEXT,
-            created_at TEXT NOT NULL DEFAULT (datetime('now')),
-            FOREIGN KEY (actor_id) REFERENCES users(id)
-        );
-    """)
-    # Backfill deadlines on existing reports without a deadline.
-    db.execute("""UPDATE reports SET due_at = datetime(created_at, CASE severity
-        WHEN 'urgent' THEN '+1 day' WHEN 'high' THEN '+3 days'
-        WHEN 'low' THEN '+14 days' ELSE '+7 days' END) WHERE due_at IS NULL""")
-    db.commit()
+    """No-op: required table/schema is provisioned in Supabase."""
+    return None
 
 
 def ensure_email_workflow_tables():
-    """Create leader-application storage and the forced-password-change flag safely."""
-    db = get_db()
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS leader_applications (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            full_name TEXT NOT NULL,
-            username TEXT NOT NULL COLLATE NOCASE,
-            email TEXT NOT NULL COLLATE NOCASE,
-            territory_id INTEGER NOT NULL,
-            department TEXT NOT NULL,
-            password_hash TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending'
-                CHECK (status IN ('pending','approved','denied')),
-            submitted_at TEXT NOT NULL DEFAULT (datetime('now')),
-            reviewed_at TEXT,
-            reviewed_by INTEGER,
-            FOREIGN KEY (territory_id) REFERENCES territories(id),
-            FOREIGN KEY (reviewed_by) REFERENCES users(id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_leader_applications_status
-            ON leader_applications(status, submitted_at);
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_leader_app_username
-            ON leader_applications(username COLLATE NOCASE) WHERE status='pending';
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_leader_app_email
-            ON leader_applications(email COLLATE NOCASE) WHERE status='pending';
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_leader_app_territory
-            ON leader_applications(territory_id) WHERE status='pending';
-    """)
-    user_columns = {row[1] for row in db.execute("PRAGMA table_info(users)")}
-    if "must_change_password" not in user_columns:
-        db.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0")
-
-    # Team Leader first-login activation and original credential recovery.
-    user_columns = {row[1] for row in db.execute("PRAGMA table_info(users)")}
-    for column, definition in (
-        ("original_username", "TEXT"),
-        ("original_email", "TEXT"),
-        ("original_password_hash", "TEXT"),
-        ("activation_required", "INTEGER NOT NULL DEFAULT 0"),
-        ("auth_version", "INTEGER NOT NULL DEFAULT 0"),
-    ):
-        if column not in user_columns:
-            db.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
-
-    # Retire the legacy forced-change flag. COREBOUND now uses the single
-    # Team Leader activation form; no separate change-password route/template exists.
-    # This changes only the obsolete flag, never the stored password hashes.
-    db.execute("UPDATE users SET must_change_password=0 WHERE COALESCE(must_change_password,0)<>0")
-
-    # Capture each pre-created Team Leader's current credentials exactly once.
-    # The .local email is an internal placeholder, not a real delivery address.
-    db.execute("""
-        UPDATE users
-           SET original_username = username,
-               original_email = email,
-               original_password_hash = password_hash,
-               activation_required = 1
-         WHERE role='team_leader'
-           AND original_username IS NULL
-    """)
-    db.execute("""
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_original_leader_username
-        ON users(original_username COLLATE NOCASE)
-        WHERE original_username IS NOT NULL
-    """)
-    db.commit()
+    """No-op: required table/schema is provisioned in Supabase."""
+    return None
 
 
 @app.before_request
 def migrate_feature_schema():
-    # Skip only if the database hasn't been initialized yet; the regular routes
-    # will provide the existing login/DB error behavior in that case.
-    try:
-        ensure_feature_tables()
-        ensure_email_workflow_tables()
-        ensure_withdrawal_tables()
-    except sqlite3.Error:
-        pass
+    # Schema changes are managed explicitly in Supabase, not during requests.
+    return None
 
 
 # ------------------------------------------------------------------
@@ -1412,8 +1197,8 @@ def configure_super_admin(password):
 
 
 def ensure_admin_db_file():
-    if not os.path.exists(DB_PATH):
-        raise click.ClickException("database.db does not exist. Initialize it from schema.sql first.")
+    if not (os.environ.get("DATABASE_URL") or os.environ.get("SUPABASE_DB_URL")):
+        raise click.ClickException("Set DATABASE_URL to your Supabase PostgreSQL connection string.")
 
 
 
@@ -1768,18 +1553,8 @@ def leader_account_setup():
 # Forgot-password / email password-reset workflow
 # ------------------------------------------------------------------
 def ensure_password_reset_table():
-    db = get_db()
-    db.execute("""
-        CREATE TABLE IF NOT EXISTS password_reset_tokens (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            token_hash TEXT NOT NULL UNIQUE,
-            expires_at TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT (datetime('now')),
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-        )
-    """)
-    db.commit()
+    """No-op: required table/schema is provisioned in Supabase."""
+    return None
 
 
 @app.route("/forgot-password", methods=["GET", "POST"])
@@ -2162,10 +1937,8 @@ def report():
 
     photo_path = None
     if photo_type:
-        os.makedirs(UPLOAD_DIR, exist_ok=True)
-        filename = f"{uuid.uuid4().hex}.{photo_type}"
-        photo.save(os.path.join(UPLOAD_DIR, filename))
-        photo_path = f"uploads/{filename}"
+        filename = f"reports/{uuid.uuid4().hex}.{photo_type}"
+        photo_path = upload_to_supabase_storage(photo, filename)
 
     try:
         cur = db.execute(
@@ -2183,7 +1956,7 @@ def report():
     except sqlite3.Error:
         db.rollback()
         if photo_path:
-            os.remove(os.path.join(BASE_DIR, "static", photo_path))
+            None
         flash("Something went wrong while saving your report. Please try again.", "error")
         return page(form, 500)
 
@@ -2335,12 +2108,12 @@ def my_report_detail(report_id):
         status=STATUS_LABELS[r["status"]], group=STATUS_GROUPS[r["status"]],
         due_at=pretty_datetime(r["due_at"]) if r["due_at"] else None,
         overdue=bool(r["due_at"] and r["due_at"] < datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S") and r["status"] not in ("resolved", "invalid")),
-        before_photo_url=url_for("static", filename=r["before_photo_path"]) if r["before_photo_path"] else None,
-        after_photo_url=url_for("static", filename=r["after_photo_path"]) if r["after_photo_path"] else None,
-        progress=[dict(message=p["message"], user=p["full_name"], when=pretty_datetime(p["created_at"]), evidence_url=url_for("static", filename=p["evidence_path"]) if p["evidence_path"] else None) for p in db.execute("SELECT p.message,p.created_at,p.evidence_path,u.full_name FROM report_progress_updates p JOIN users u ON u.id=p.user_id WHERE p.report_id=? ORDER BY p.created_at,p.id", (report_id,))],
+        before_photo_url=asset_url(r["before_photo_path"]) if r["before_photo_path"] else None,
+        after_photo_url=asset_url(r["after_photo_path"]) if r["after_photo_path"] else None,
+        progress=[dict(message=p["message"], user=p["full_name"], when=pretty_datetime(p["created_at"]), evidence_url=asset_url(p["evidence_path"]) if p["evidence_path"] else None) for p in db.execute("SELECT p.message,p.created_at,p.evidence_path,u.full_name FROM report_progress_updates p JOIN users u ON u.id=p.user_id WHERE p.report_id=? ORDER BY p.created_at,p.id", (report_id,))],
         assigned_leader=r["leader_name"] or "Not assigned",
         assigned_member=r["member_name"] or "Not assigned",
-        photo_url=url_for("static", filename=r["photo_path"]) if r["photo_path"] else None,
+        photo_url=asset_url(r["photo_path"]) if r["photo_path"] else None,
         timeline=timeline,
         assignment_history=[dict(actor=a["actor_name"] or "System", previous_leader=a["previous_leader"] or "Unassigned", new_leader=a["new_leader"] or "Unassigned", previous_member=a["previous_member"] or "Unassigned", new_member=a["new_member"] or "Unassigned", note=a["note"], when=pretty_datetime(a["changed_at"])) for a in db.execute("SELECT ah.*, actor.full_name AS actor_name, pl.full_name AS previous_leader, nl.full_name AS new_leader, pm.full_name AS previous_member, nm.full_name AS new_member FROM report_assignment_history ah LEFT JOIN users actor ON actor.id=ah.actor_id LEFT JOIN users pl ON pl.id=ah.previous_leader_id LEFT JOIN users nl ON nl.id=ah.new_leader_id LEFT JOIN users pm ON pm.id=ah.previous_member_id LEFT JOIN users nm ON nm.id=ah.new_member_id WHERE ah.report_id=? ORDER BY ah.changed_at,ah.id", (report_id,))],
     )
@@ -2574,12 +2347,12 @@ def leader_report_detail(report_id):
         status=STATUS_LABELS[r["status"]], group=STATUS_GROUPS[r["status"]],
         member=r["member"], member_id=r["assigned_member_id"],
         can_assign=r["status"] in ("submitted", "assigned"),
-        photo_url=url_for("static", filename=r["photo_path"]) if r["photo_path"] else None,
+        photo_url=asset_url(r["photo_path"]) if r["photo_path"] else None,
         due_at=pretty_datetime(r["due_at"]) if r["due_at"] else None,
         overdue=bool(r["due_at"] and r["due_at"] < datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S") and r["status"] not in ("resolved", "invalid")),
-        before_photo_url=url_for("static", filename=r["before_photo_path"]) if r["before_photo_path"] else None,
-        after_photo_url=url_for("static", filename=r["after_photo_path"]) if r["after_photo_path"] else None,
-        progress=[dict(message=p["message"], user=p["full_name"], when=pretty_datetime(p["created_at"]), evidence_url=url_for("static", filename=p["evidence_path"]) if p["evidence_path"] else None) for p in db.execute("SELECT p.message,p.created_at,p.evidence_path,u.full_name FROM report_progress_updates p JOIN users u ON u.id=p.user_id WHERE p.report_id=? ORDER BY p.created_at,p.id", (report_id,))],
+        before_photo_url=asset_url(r["before_photo_path"]) if r["before_photo_path"] else None,
+        after_photo_url=asset_url(r["after_photo_path"]) if r["after_photo_path"] else None,
+        progress=[dict(message=p["message"], user=p["full_name"], when=pretty_datetime(p["created_at"]), evidence_url=asset_url(p["evidence_path"]) if p["evidence_path"] else None) for p in db.execute("SELECT p.message,p.created_at,p.evidence_path,u.full_name FROM report_progress_updates p JOIN users u ON u.id=p.user_id WHERE p.report_id=? ORDER BY p.created_at,p.id", (report_id,))],
         timeline=timeline, members=members,
         assignment_history=[dict(actor=a["actor_name"] or "System", previous_leader=a["previous_leader"] or "Unassigned", new_leader=a["new_leader"] or "Unassigned", previous_member=a["previous_member"] or "Unassigned", new_member=a["new_member"] or "Unassigned", note=a["note"], when=pretty_datetime(a["changed_at"])) for a in db.execute("SELECT ah.*, actor.full_name AS actor_name, pl.full_name AS previous_leader, nl.full_name AS new_leader, pm.full_name AS previous_member, nm.full_name AS new_member FROM report_assignment_history ah LEFT JOIN users actor ON actor.id=ah.actor_id LEFT JOIN users pl ON pl.id=ah.previous_leader_id LEFT JOIN users nl ON nl.id=ah.new_leader_id LEFT JOIN users pm ON pm.id=ah.previous_member_id LEFT JOIN users nm ON nm.id=ah.new_member_id WHERE ah.report_id=? ORDER BY ah.changed_at,ah.id", (report_id,))],
     )
@@ -2886,7 +2659,7 @@ def member_task_detail(report_id):
                    "WHERE report_id = ?", (report_id,)).fetchone()
     if v:
         finding = {"damage_exists": bool(v["damage_exists"]), "remarks": v["remarks"] or "",
-                   "proof_url": url_for("static", filename=v["proof_path"]) if v["proof_path"] else None,
+                   "proof_url": asset_url(v["proof_path"]) if v["proof_path"] else None,
                    "when": pretty_datetime(v["verified_at"])}
 
     timeline = [
@@ -2905,14 +2678,14 @@ def member_task_detail(report_id):
         incident=pretty_incident(r["incident_date"], r["incident_time"]),
         submitted=pretty_datetime(r["created_at"]),
         status=STATUS_LABELS[r["status"]], group=STATUS_GROUPS[r["status"]], status_key=r["status"],
-        photo_url=url_for("static", filename=r["photo_path"]) if r["photo_path"] else None,
+        photo_url=asset_url(r["photo_path"]) if r["photo_path"] else None,
         finding=finding, timeline=timeline,
         assignment_history=[dict(actor=a["actor_name"] or "System", previous_leader=a["previous_leader"] or "Unassigned", new_leader=a["new_leader"] or "Unassigned", previous_member=a["previous_member"] or "Unassigned", new_member=a["new_member"] or "Unassigned", note=a["note"], when=pretty_datetime(a["changed_at"])) for a in db.execute("SELECT ah.*, actor.full_name AS actor_name, pl.full_name AS previous_leader, nl.full_name AS new_leader, pm.full_name AS previous_member, nm.full_name AS new_member FROM report_assignment_history ah LEFT JOIN users actor ON actor.id=ah.actor_id LEFT JOIN users pl ON pl.id=ah.previous_leader_id LEFT JOIN users nl ON nl.id=ah.new_leader_id LEFT JOIN users pm ON pm.id=ah.previous_member_id LEFT JOIN users nm ON nm.id=ah.new_member_id WHERE ah.report_id=? ORDER BY ah.changed_at,ah.id", (report_id,))],
         due_at=pretty_datetime(r["due_at"]) if r["due_at"] else None,
         overdue=bool(r["due_at"] and r["due_at"] < datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S") and r["status"] not in ("resolved", "invalid")),
-        before_photo_url=url_for("static", filename=r["before_photo_path"]) if r["before_photo_path"] else None,
-        after_photo_url=url_for("static", filename=r["after_photo_path"]) if r["after_photo_path"] else None,
-        progress=[dict(message=p["message"], user=p["full_name"], when=pretty_datetime(p["created_at"]), evidence_url=url_for("static", filename=p["evidence_path"]) if p["evidence_path"] else None) for p in db.execute("SELECT p.message,p.created_at,p.evidence_path,u.full_name FROM report_progress_updates p JOIN users u ON u.id=p.user_id WHERE p.report_id=? ORDER BY p.created_at,p.id", (report_id,))],
+        before_photo_url=asset_url(r["before_photo_path"]) if r["before_photo_path"] else None,
+        after_photo_url=asset_url(r["after_photo_path"]) if r["after_photo_path"] else None,
+        progress=[dict(message=p["message"], user=p["full_name"], when=pretty_datetime(p["created_at"]), evidence_url=asset_url(p["evidence_path"]) if p["evidence_path"] else None) for p in db.execute("SELECT p.message,p.created_at,p.evidence_path,u.full_name FROM report_progress_updates p JOIN users u ON u.id=p.user_id WHERE p.report_id=? ORDER BY p.created_at,p.id", (report_id,))],
     )
 
 
@@ -2975,10 +2748,8 @@ def member_task_update(report_id, action):
             if size > MAX_PHOTO_BYTES:
                 return jsonify(error="The photo is too large. Please choose an image under 5 MB."), 400
         if photo_type:
-            os.makedirs(UPLOAD_DIR, exist_ok=True)
-            filename = f"proof_{uuid.uuid4().hex}.{photo_type}"
-            photo.save(os.path.join(UPLOAD_DIR, filename))
-            proof_path = f"uploads/{filename}"
+            filename = f"verification/{uuid.uuid4().hex}.{photo_type}"
+            proof_path = upload_to_supabase_storage(photo, filename)
 
         exists = damage == "1"
         new_status, note = ("confirmed" if exists else "invalid"), remarks
@@ -2988,7 +2759,7 @@ def member_task_update(report_id, action):
         except sqlite3.IntegrityError:
             db.rollback()
             if proof_path:
-                os.remove(os.path.join(BASE_DIR, "static", proof_path))
+                None
             return jsonify(error="A finding was already recorded for this report."), 409
         if exists:
             notify(db, reporter, report_id, f"The damage in your report {ticket} was confirmed. Repair will follow.")
@@ -3069,8 +2840,7 @@ def save_report_progress(report_id, actor_role):
         kind=detect_image_type(head)
         if kind is None or size > MAX_PHOTO_BYTES:
             return jsonify(error="Evidence must be a PNG, JPG or WEBP image under 5 MB."), 400
-        os.makedirs(UPLOAD_DIR, exist_ok=True)
-        filename=f"progress_{uuid.uuid4().hex}.{kind}"; evidence.save(os.path.join(UPLOAD_DIR, filename)); evidence_path=f"uploads/{filename}"
+        filename=f"progress/{uuid.uuid4().hex}.{kind}"; evidence_path=upload_to_supabase_storage(evidence, filename)
     db.execute("INSERT INTO report_progress_updates(report_id,user_id,message,evidence_path) VALUES(?,?,?,?)", (report_id,uid,message,evidence_path))
     add_history_note(db, report_id, report["status"], "Progress update: " + message[:400], uid)
     recipients={report["reporter_id"], report["assigned_leader_id"], report["assigned_member_id"]}
@@ -3105,13 +2875,13 @@ def leader_report_evidence(report_id):
     head=photo.stream.read(12); photo.stream.seek(0,os.SEEK_END); size=photo.stream.tell(); photo.stream.seek(0)
     ext=detect_image_type(head)
     if ext is None or size>MAX_PHOTO_BYTES: return jsonify(error="Photo must be PNG, JPG or WEBP under 5 MB."),400
-    os.makedirs(UPLOAD_DIR,exist_ok=True); filename=f"{kind}_{uuid.uuid4().hex}.{ext}"; photo.save(os.path.join(UPLOAD_DIR,filename)); path=f"uploads/{filename}"
+    filename=f"repair/{kind}_{uuid.uuid4().hex}.{ext}"; path=upload_to_supabase_storage(photo, filename)
     col="before_photo_path" if kind=="before" else "after_photo_path"
     db.execute(f"UPDATE reports SET {col}=? WHERE id=?",(path,report_id))
     add_history_note(db,report_id,r and db.execute("SELECT status FROM reports WHERE id=?",(report_id,)).fetchone()[0],f"{kind.title()} repair photo uploaded",session["user_id"])
     for recipient in {r["reporter_id"],r["assigned_member_id"]}:
         if recipient and recipient!=session["user_id"]: notify(db,recipient,report_id,f"{kind.title()} repair photo added to {r['ticket_no']}.")
-    db.commit(); return jsonify(ok=True,url=url_for("static",filename=path))
+    db.commit(); return jsonify(ok=True,url=asset_url(path))
 
 
 @app.route("/home")
@@ -3192,11 +2962,10 @@ def seed_departments_from_territories():
         conn.commit()
 
 
-init_db()
+# Supabase schema/data are provisioned separately. Seed helpers are safe/idempotent.
 with app.app_context():
-    ensure_admin_tables()
-seed_teams()
-seed_departments_from_territories()
+    seed_teams()
+    seed_departments_from_territories()
 
 if __name__ == "__main__":
     # Local development server only. Do not expose the Flask debugger publicly.
