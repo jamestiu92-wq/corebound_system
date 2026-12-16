@@ -2732,7 +2732,11 @@ def member_task_update(report_id, action):
         notify(db, reporter, report_id, f"Your report {ticket} has been resolved. Thank you for reporting it!")
         notify(db, leader, report_id, f"{name} resolved {ticket} - {title}.")
 
-    db.execute("UPDATE reports SET status = ?, resolved_at = CASE WHEN ? = 'resolved' THEN CURRENT_TIMESTAMP "
+    # resolved_at is stored as TEXT in the migrated schema. Convert the
+    # PostgreSQL timestamp to the same sortable text format before CASE
+    # combines it with the existing resolved_at value.
+    db.execute("UPDATE reports SET status = ?, resolved_at = CASE WHEN ? = 'resolved' "
+               "THEN TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') "
                "ELSE resolved_at END WHERE id = ?", (new_status, new_status, report_id))
     add_history_note(db, report_id, new_status, note, me)
     db.commit()
