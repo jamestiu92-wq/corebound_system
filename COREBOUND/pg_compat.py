@@ -38,10 +38,26 @@ class Connection:
             return None
         q = re.sub(r"\bINSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", q, flags=re.I)
         ignore = bool(re.search(r"\bINSERT\s+OR\s+IGNORE\b", sql, re.I))
-        # Preserve SQLite's case-insensitive behavior only for account identity fields.
+        # Preserve case-insensitive account comparisons ONLY in predicates.
+        # Do not rewrite UPDATE SET assignments: PostgreSQL requires a bare
+        # target column (username = %s), not LOWER(username) = LOWER(...).
         ci_cols = r"(?:username|email|original_username|original_email)"
-        q = re.sub(rf"\b({ci_cols})\s*=\s*\?\s*(?:COLLATE\s+NOCASE)?", r"LOWER(\1)=LOWER(?) ", q, flags=re.I)
-        q = re.sub(rf"\b({ci_cols})\s*<>\s*'([^']*)'\s*(?:COLLATE\s+NOCASE)?", r"LOWER(\1)<>LOWER('\2')", q, flags=re.I)
+        where_match = re.search(r"\bWHERE\b", q, flags=re.I)
+        if where_match:
+            head, predicate = q[:where_match.start()], q[where_match.start():]
+            predicate = re.sub(
+                rf"\b({ci_cols})\s*=\s*\?\s*(?:COLLATE\s+NOCASE)?",
+                r"LOWER(\1)=LOWER(?)",
+                predicate,
+                flags=re.I,
+            )
+            predicate = re.sub(
+                rf"\b({ci_cols})\s*<>\s*'([^']*)'\s*(?:COLLATE\s+NOCASE)?",
+                r"LOWER(\1)<>LOWER('\2')",
+                predicate,
+                flags=re.I,
+            )
+            q = head + predicate
         q = re.sub(r"\bORDER\s+BY\s+([A-Za-z_][\w.]*)\s+COLLATE\s+NOCASE", r"ORDER BY LOWER(\1)", q, flags=re.I)
         q = re.sub(r"\bCOLLATE\s+NOCASE\b", "", q, flags=re.I)
         # SQLite datetime modifiers used by COREBOUND.
